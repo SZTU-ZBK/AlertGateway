@@ -97,6 +97,8 @@ bool StreamThread::open_rtmp() {
 }
 
 void StreamThread::close_rtmp() {
+    latency_.reset_connection();
+    output_timeline_ = {};
     if (fmt_ctx_) {
         if (header_written_) av_write_trailer(fmt_ctx_);
         if (fmt_ctx_->pb)    avio_closep(&fmt_ctx_->pb);
@@ -106,8 +108,6 @@ void StreamThread::close_rtmp() {
         header_written_ = false;
         extradata_set_  = false;
         pkt_idx_ = 0;
-        stream_pts_origin_ms_ = -1;
-        last_stream_pts_ms_ = -1;
         // sps_/pps_ 保留：MPP 编码器只在首帧关键帧带 SPS/PPS，
         // 重连后直接用缓存值写 header，不用等下一个关键帧
     }
@@ -181,16 +181,16 @@ StreamThread::parse_annexb(const uint8_t* buf, size_t len) const {
     return nalus;
 }
 
-// 把一个 EncodedPacket（一帧H.264数据，可能包含多个NALU）转成RTMP/FLV要的格式写出去。
+// 把一个 EncodedPacket（完整帧或 MPP 分片，包含完整 NALU）转为 RTMP/FLV 写出。
 // 流程：拆出NALU → 第一次遇到关键帧时顺带把SPS/PPS缓存下来并写header →
 // 把视频帧数据(去掉SPS/PPS,它们已经进了extradata)重新拼成AVCC格式 → 调FFmpeg写帧。
-bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
-    written = false;
-    const auto pack_started = latency::Clock::now();
+bool StreamThread::write_packet(const EncodedPacket& ep, bool& handled, bool& picture) {
+    handled = false;
+    picture = false;
     auto nalus = parse_annexb(ep.data.data(), ep.data.size());//按照起始码划分NALU
 
-    // 只有关键帧才会带SPS/PPS（MPP编码器的行为），还没设置过extradata时才需要找一次
-    if (!extradata_set_ && ep.is_keyframe) {
+    // 初始化 header；分片模式按实际 NALU 收集参数集，不依赖每个分片都有关键帧标志。
+    if (!extradata_set_) {
         for (const auto& n : nalus) {
             if (n.type == 7) sps_.assign(n.data, n.data + n.size);
             if (n.type == 8) pps_.assign(n.data, n.data + n.size);
@@ -210,6 +210,7 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
     std::vector<uint8_t> avcc;
     for (const auto& n : nalus) {
         if (n.type == 7 || n.type == 8) continue;
+        if (n.type >= 1 && n.type <= 5) picture = true;
         uint32_t sz = static_cast<uint32_t>(n.size);
         avcc.push_back((sz >> 24) & 0xFF);
         avcc.push_back((sz >> 16) & 0xFF);
@@ -218,7 +219,10 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
         avcc.insert(avcc.end(), n.data, n.data + n.size);
     }
     if (avcc.empty()) {
-        return true; // 只有 SPS/PPS，没有画面包写入。
+        // 参数包只有在 header 已成功写出并 flush 后才算处理成功；它本身不构成画面帧。
+        avio_flush(fmt_ctx_->pb);
+        handled = !nalus.empty() && fmt_ctx_->pb->error >= 0;
+        return fmt_ctx_->pb->error >= 0;
     }
 
     // Use the MPP/source timestamp. A fixed pkt_idx_ would claim 30 FPS even
@@ -230,27 +234,17 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
     }
     pkt->data  = avcc.data();
     pkt->size  = static_cast<int>(avcc.size());
-    if (stream_pts_origin_ms_ < 0) stream_pts_origin_ms_ = ep.pts;
-    int64_t relative_pts_ms = std::max<int64_t>(0, ep.pts - stream_pts_origin_ms_); //从0开始计数，用于统一时间轴
-    if (last_stream_pts_ms_ >= 0 && relative_pts_ms <= last_stream_pts_ms_) {
-        relative_pts_ms = last_stream_pts_ms_ + std::max<int64_t>(1, 1000 / cfg_.fps);
-    }
-    last_stream_pts_ms_ = relative_pts_ms;
-    pkt->pts   = pkt->dts = relative_pts_ms;
+    pkt->pts = pkt->dts = output_timeline_.timestamp(ep.frame_token, ep.pts, cfg_.fps,
+                                                    latency::Clock::now());
     pkt->flags = ep.is_keyframe ? AV_PKT_FLAG_KEY : 0;
     av_packet_rescale_ts(pkt, AVRational{1, 1000}, video_st_->time_base);
-    write_timings_.pack.add(pack_started); // NALU 解析、header 和 AVCC/AVPacket 准备。
-    const auto write_started = latency::Clock::now();
     int ret = av_write_frame(fmt_ctx_, pkt);
-    write_timings_.write.add(write_started); // 包含复用及本次调用触发的 I/O。
     av_packet_free(&pkt);
     if (ret < 0) return false;
     // av_write_frame 也可能触发 I/O；flush 推出剩余 AVIO 缓冲，不代表对端收到。
-    const auto flush_started = latency::Clock::now();
     avio_flush(fmt_ctx_->pb);    //`flush` 用于推动剩余缓冲数据写出
-    write_timings_.flush.add(flush_started);
-    written = fmt_ctx_->pb->error >= 0;
-    return written;
+    handled = fmt_ctx_->pb->error >= 0;
+    return handled;
 }
 
 // 断线重连：先彻底关掉旧连接，然后阻塞循环重试open_rtmp()直到连上（或running_变false）。
@@ -259,6 +253,7 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
 void StreamThread::reconnect_loop() {
     close_rtmp();
     while (running_) {
+        report_latency();
         if (open_rtmp()) {
             // 用缓存的 SPS/PPS 立刻写 header，不等下一个关键帧
             if (!sps_.empty() && !pps_.empty()) {
@@ -271,6 +266,7 @@ void StreamThread::reconnect_loop() {
         std::cerr << channel_tag(cfg_) << "StreamThread: reconnect failed, retry in 3s\n";
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (running_ && std::chrono::steady_clock::now() < deadline) {
+            report_latency();
             EncodedPacket discard;
             in_queue_.pop(discard, 100);  // 持续排空队列，防止背压
         }
@@ -284,10 +280,9 @@ void StreamThread::reconnect_loop() {
 void StreamThread::run() {
     using clk = std::chrono::steady_clock;
     auto last_ok = clk::now();
-    latency::Stats total_time;
-    auto stats_t = clk::now();
 
     while (running_) {
+        report_latency();
         EncodedPacket ep;
         if (!in_queue_.pop(ep, 200)) {
             // 5s 内没有成功写包，检查 AVIO 错误标志
@@ -305,32 +300,33 @@ void StreamThread::run() {
         if (cfg_.sink == StreamSinkType::MetricsOnly) {  // MetricsOnly 模式只消费，不写网络或文件。
             last_ok = clk::now();
         } else {
-            const auto packet_started = clk::now();
-            bool written = false;
-            const bool ok = write_packet(ep, written);
+            bool handled = false, picture = false;
+            const bool ok = write_packet(ep, handled, picture);
             const auto packet_finished = clk::now();
+            latency_.observe(ep.frame_token, ep.part_index, ep.last_part, ep.trace,
+                             ok && handled, picture, packet_finished);
             if (!ok) {
                 std::cerr << channel_tag(cfg_) << "StreamThread: write failed, reconnecting...\n";
                 reconnect_loop();
                 last_ok = clk::now();
-            } else if (written) {
+            } else if (handled) {
                 last_ok = packet_finished;
-                total_time.add(packet_started, packet_finished);
             }
         }
-
-        const double elapsed = std::chrono::duration<double>(clk::now() - stats_t).count();
-        if (elapsed >= 10.0) {
-            std::ostringstream log;
-            log << "[Stream] channel=" << cfg_.channel_id << " avg";
-            total_time.write(log, "total");
-            write_timings_.pack.write(log, "pack");
-            write_timings_.write.write(log, "write");
-            write_timings_.flush.write(log, "flush");
-            latency::write_line(log.str());
-            total_time = {};
-            write_timings_ = {};
-            stats_t = clk::now();
-        }
     }
+}
+
+void StreamThread::report_latency() {
+    const auto now = latency::Clock::now();
+    latency_.expire(now);
+    if (now - stats_t_ < std::chrono::seconds(10)) return;
+    std::ostringstream log;
+    log << "[Latency] channel=" << cfg_.channel_id << " frames=" << latency_.total.samples << " avg";
+    latency_.total.write(log, "total");
+    latency_.decode.write(log, "decode");
+    latency_.encode.write(log, "encode");
+    latency_.stream.write(log, "stream");
+    latency::write_line(log.str());
+    latency_.reset_window();
+    stats_t_ = now;
 }

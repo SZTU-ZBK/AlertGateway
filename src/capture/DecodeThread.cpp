@@ -73,27 +73,43 @@ void DecodeThread::run() {
     if (mpp_buffer_group_get_internal(&output_buffer_group_, MPP_BUFFER_TYPE_DRM) != MPP_OK)
         throw std::runtime_error("failed to create DRM output buffer group");
     StreamMessage message;
-    while (running_ && packets_.pop(message)) {
+    uint64_t active_generation = 0;
+    constexpr int idle_poll_ms = 2; // 对照实验：避免取输出完全依赖下一个输入包到来。
+    while (running_) {
+        const bool got_message = packets_.pop(message, codec_ctx_ ? idle_poll_ms : -1);
         if (!running_)
             break;
+        if (!got_message) {
+            if (packets_.is_closed()) break;
+            // 超时只尝试接收现有输出，不送空包/EOS，也不并发访问 AVCodecContext。
+            if (codec_ctx_ && receive(true) < 0) {
+                reset();
+                reconnect_generation_ = active_generation;
+            }
+            report_latency();
+            continue;
+        }
         switch (message.kind) {
         case StreamMessage::Kind::Start:
             reset();
+            active_generation = message.generation;
             if (!open(message))
                 throw std::runtime_error("decoder initialization failed");
             break;
         case StreamMessage::Kind::Packet:
             // 解码错误后丢弃旧会话余包，等待 End/Start 重建上下文。
-            if (codec_ctx_ && !decode(message.packet.get(), latency::Clock::now())) {
+            if (codec_ctx_ && !decode(message.packet.get(), message.input_ready)) {
                 reset();
                 reconnect_generation_ = message.generation;
             }
             break;
         case StreamMessage::Kind::End:
             reset();
+            active_generation = 0;
             break;
         }
         message = {}; // 包被接受后释放自己的引用，不将其留到下一次阻塞 pop。
+        report_latency();
     }
     reset();
 }
@@ -179,14 +195,14 @@ bool DecodeThread::open(const StreamMessage& start) {
     return true;
 }
 
-bool DecodeThread::decode(const AVPacket* packet, latency::TimePoint dequeued_at) {
+bool DecodeThread::decode(const AVPacket* packet, latency::TimePoint input_ready) {
     // 同一个包遇到 EAGAIN 必须保留，先取输出，再重试送入。
-    const auto send_started = latency::Clock::now();
+    const auto submit_started = latency::Clock::now();
     while (running_) {
         const int ret = avcodec_send_packet(codec_ctx_, packet);
         if (ret == 0) {
             if (packet->pts != AV_NOPTS_VALUE)
-                decode_pending_.submit(packet->pts, send_started, dequeued_at);
+                decode_pending_.add(packet->pts, {input_ready, submit_started}, latency::Clock::now());
             return receive() >= 0;
         }
         if (ret != AVERROR(EAGAIN)) {
@@ -202,7 +218,7 @@ bool DecodeThread::decode(const AVPacket* packet, latency::TimePoint dequeued_at
     return true;
 }
 
-int DecodeThread::receive() {
+int DecodeThread::receive(bool idle_poll) {
     int count = 0;
     while (running_) {
         const int ret = avcodec_receive_frame(codec_ctx_, frame_);
@@ -213,6 +229,7 @@ int DecodeThread::receive() {
             return -1;
         }
         ++count;
+        if (idle_poll) ++idle_frames_;
         dispatch(latency::Clock::now());
         av_frame_unref(frame_);
     }
@@ -222,8 +239,14 @@ int DecodeThread::receive() {
 void DecodeThread::dispatch(latency::TimePoint received_at) {
     // 使用未归一化的原始 PTS；不拿媒体时间戳直接减单调时钟。
     const int64_t output_pts = frame_->pts != AV_NOPTS_VALUE ? frame_->pts : frame_->best_effort_timestamp;
-    latency::TimePoint frame_started;
-    const bool matched = decode_pending_.complete(output_pts, received_at, decode_latency_, &frame_started);
+    latency::FrameTrace trace;
+    PendingDecode timing{};
+    if (auto* pending = decode_pending_.find(output_pts, received_at)) {
+        timing = *pending;
+        trace.valid = true;
+        trace.input_ready = timing.input_ready;
+    }
+    decode_pending_.erase(output_pts);
     int w = frame_->width;
     int h = frame_->height;
     if (w != cfg_.width || h != cfg_.height || (w & 1) || (h & 1)) {
@@ -308,10 +331,8 @@ void DecodeThread::dispatch(latency::TimePoint received_at) {
         }
         const int dst_fd = mpp_buffer_get_fd(output_buffer);
         const int dst_stride = output_width_;
-        const auto resize_started = std::chrono::steady_clock::now();
         const bool rga_ok = rga_resize_fd(src_fd, src_stride, src_vstride, dst_fd, dst_stride, w, h,
                                           output_width_, output_height_);
-        resize_time_.add(resize_started);
         if (!rga_ok) {
             mpp_buffer_put(output_buffer);
             return;
@@ -332,27 +353,36 @@ void DecodeThread::dispatch(latency::TimePoint received_at) {
     // 拉流/解码偶发 burst 不应因容量为 1 的队列立即丢掉编码帧；
     // 有界等待仍可在编码真正卡住时避免无限阻塞。
     if (running_) {
-        const auto dispatch_started = latency::Clock::now();
+        trace.encode_begin = latency::Clock::now();
+        frame_obj.trace = trace;
         enc_queue_.push(frame_obj, 100);
         submit_inference_(std::move(frame_obj));
         const auto dispatched_at = latency::Clock::now();
-        dispatch_time_.add(dispatch_started, dispatched_at);
-        // 对应输入包出队 -> 本帧解码、缩放及分发结束，不含拉流和包队列等待。
-        if (matched)
-            total_time_.add(frame_started, dispatched_at);
+        // 按同一帧的 PTS 关联，跨多次 send/receive；不是一次 API 调用的耗时。
+        // 这组统计包含分发尝试，独立于推流端仅统计成功输出帧的 [Latency]。
+        if (trace.valid) {
+            queue_time_.add(timing.input_ready, timing.submit_started);
+            decode_time_.add(timing.submit_started, received_at);
+            resize_time_.add(received_at, trace.encode_begin);
+            dispatch_time_.add(trace.encode_begin, dispatched_at);
+            total_time_.add(timing.input_ready, dispatched_at);
+        }
     }
+}
 
-    auto now = std::chrono::steady_clock::now();
-    const double elapsed = std::chrono::duration<double>(now - stats_t_).count();
-    if (elapsed >= 10.0) {
-        std::ostringstream log;
-        log << "[Decode] channel=" << cfg_.channel_id << " avg";
-        total_time_.write(log, "total");
-        decode_latency_.write(log, "decode");
-        resize_time_.write(log, "resize");
-        dispatch_time_.write(log, "dispatch");
-        latency::write_line(log.str());
-        decode_latency_ = resize_time_ = dispatch_time_ = total_time_ = {};
-        stats_t_ = now;
-    }
+void DecodeThread::report_latency() {
+    const auto now = latency::Clock::now();
+    if (now - stats_t_ < std::chrono::seconds(10)) return;
+    std::ostringstream log;
+    log << "[Decode] channel=" << cfg_.channel_id << " frames=" << total_time_.samples
+        << " idle_frames=" << idle_frames_ << " avg";
+    total_time_.write(log, "total");
+    queue_time_.write(log, "queue");
+    decode_time_.write(log, "decode");
+    resize_time_.write(log, "resize");
+    dispatch_time_.write(log, "dispatch");
+    latency::write_line(log.str());
+    total_time_ = queue_time_ = decode_time_ = resize_time_ = dispatch_time_ = {};
+    idle_frames_ = 0;
+    stats_t_ = now;
 }

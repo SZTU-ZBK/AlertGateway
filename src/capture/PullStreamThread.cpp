@@ -2,7 +2,6 @@
 #include "common/LatencyStats.hpp"
 #include <chrono>
 #include <iostream>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 extern "C" {
@@ -23,8 +22,6 @@ PullStreamThread::PullStreamThread(const PullStreamConfig& cfg, BlockingQueue<St
 std::string PullStreamThread::log_tag() const { return "[channel=" + cfg_.channel_id + "] "; }
 
 void PullStreamThread::run() {
-    latency::Stats read_time, enqueue_time, total_time;
-    auto stats_t = latency::Clock::now();
     while (running_) {
         const uint64_t generation = ++generation_;
         AVFormatContext* context = avformat_alloc_context();
@@ -87,9 +84,8 @@ void PullStreamThread::run() {
             message.packet.reset(av_packet_alloc());
             if (!message.packet)
                 throw std::bad_alloc();
-            const auto read_started = latency::Clock::now();
             const int ret = av_read_frame(context, message.packet.get());
-            const auto read_finished = latency::Clock::now();
+            message.input_ready = latency::Clock::now();
             if (ret < 0) {
                 if (running_) {
                     char error[256];
@@ -103,20 +99,7 @@ void PullStreamThread::run() {
             // 无限期等待空位，不因超时丢掉压缩包；stop/解码失败通过 close 唤醒。
             if (!packet_queue_.push(std::move(message)))
                 break;
-            const auto enqueued_at = latency::Clock::now();
-            read_time.add(read_started, read_finished);
-            enqueue_time.add(read_finished, enqueued_at);
-            total_time.add(read_started, enqueued_at);
-            if (std::chrono::duration<double>(enqueued_at - stats_t).count() >= 10.0) {
-                std::ostringstream log;
-                log << "[Pull] channel=" << cfg_.channel_id << " avg";
-                total_time.write(log, "total");
-                read_time.write(log, "read");
-                enqueue_time.write(log, "enqueue");
-                latency::write_line(log.str());
-                read_time = enqueue_time = total_time = {};
-                stats_t = enqueued_at;
-            }
+
         }
         input.reset();
         // End 在旧包之后、新 Start 之前：解码线程重置上下文及 PTS 关联记录。

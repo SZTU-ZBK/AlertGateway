@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include "common/LatencyStats.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
@@ -25,4 +26,5 @@ struct StreamMessage {
     AVRational time_base{0, 1};
     double source_fps = 0;
     PacketPtr packet;
+    latency::TimePoint input_ready{}; // 完整视频包由 av_read_frame 返回的时刻。
 };

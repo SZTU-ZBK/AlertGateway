@@ -81,7 +81,7 @@ private:
     MppCtx         ctx_       = nullptr;  // MPP 编码上下文
     MppApi*        mpi_       = nullptr;  // MPP 函数接口表，编解码操作都通过它调用
     MppBufferGroup drawing_buffer_group_ = nullptr; // 独立绘制副本的 DMA buffer 池
-    int64_t        frame_idx_ = 0;        // 累计编码帧数，用于按 cfg_.fps 推算每帧的PTS
+    int64_t        frame_idx_ = 0;        // 唯一提交编号，用于 MPP 异步回包关联；不作为媒体 PTS。
     // 同一检测快照通常会被连续编码到多个视频帧；只审计/记录一次，避免重复刷日志。
     uint64_t       last_audited_detection_frame_id_ = UINT64_MAX;
     int64_t        last_audited_detection_pts_ms_ = INT64_MIN;

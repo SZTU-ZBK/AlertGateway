@@ -20,9 +20,10 @@ class DecodeThread {
     std::string log_tag() const;
     bool open(const StreamMessage& start);
     void reset();
-    bool decode(const AVPacket* packet, latency::TimePoint dequeued_at);
-    int receive();
+    bool decode(const AVPacket* packet, latency::TimePoint input_ready);
+    int receive(bool idle_poll = false);
     void dispatch(latency::TimePoint received_at);
+    void report_latency();
 
     PullStreamConfig cfg_;
     BlockingQueue<StreamMessage>& packets_;
@@ -41,7 +42,12 @@ class DecodeThread {
     int64_t last_media_pts_ms_ = AV_NOPTS_VALUE;
     uint64_t next_frame_id_ = 0, frame_index_ = 0;
     int mismatch_count_ = 0, warn_count_ = 0;
-    latency::PtsTracker decode_pending_;
-    latency::Stats decode_latency_, resize_time_, dispatch_time_, total_time_;
+    struct PendingDecode {
+        latency::TimePoint input_ready;
+        latency::TimePoint submit_started;
+    };
+    latency::PendingFrames<PendingDecode> decode_pending_;
+    latency::Stats total_time_, queue_time_, decode_time_, resize_time_, dispatch_time_;
+    uint64_t idle_frames_ = 0; // 本窗口内，等包超时后未送新包而取出的图像数。
     latency::TimePoint stats_t_ = latency::Clock::now();
 };

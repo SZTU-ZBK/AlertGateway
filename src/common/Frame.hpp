@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include "common/FrameLatency.hpp"
 
 #include "mpp_buffer.h"
 
@@ -90,6 +91,7 @@ struct Detection {
 // raw_data 由 V4L2 mmap 拷贝填入；其底层存储在编码/推理队列间共享；rgb_data 由 EncodeThread 在 YUYV→NV12
 // 转换过程中顺带生成，供调试或未来扩展使用（当前叠框直接在 NV12 上操作）。
 struct Frame {
+    latency::FrameTrace trace;
     SharedByteBuffer raw_data;          // V4L2 采集的原始 YUYV422 数据，或拉流解码后的 NV12 数据
     std::shared_ptr<MppBufferHolder> dma_buffer; // 可选：MPP/RGA 共享的 DMA-BUF NV12
     std::vector<uint8_t> rgb_data;      // 转换后的 RGB24 数据（原始分辨率，暂未使用）
@@ -124,8 +126,12 @@ struct Frame {
 };
 
 // MPP 硬编后的 H.264 码流包，在 EncodeThread → StreamThread 之间流转。
-// pts/dts 按帧号递增，StreamThread 据此写入 RTMP flv tag 的时间戳字段。
+// pts/dts 保留媒体时间戳；同一帧的所有分片共享 frame_token 和媒体 PTS。
 struct EncodedPacket {
+    int64_t frame_token = 0;       // 编码器唯一提交编号，与媒体 PTS 分离。
+    uint32_t part_index = 0;
+    bool last_part = true;
+    latency::FrameTrace trace;
     std::vector<uint8_t> data;      //编码后的码流包
     bool    is_keyframe = false;  // IDR 帧标志，StreamThread 需先发 SPS/PPS extradata
     int64_t pts         = 0;     // 显示时间戳（ms）
