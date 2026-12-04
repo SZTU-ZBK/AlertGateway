@@ -6,6 +6,7 @@
 
 #include "capture/CaptureThread.hpp"
 #include "capture/PullStreamThread.hpp"
+#include "capture/DecodeThread.hpp"
 
 using json = nlohmann::json;
 
@@ -265,7 +266,11 @@ void ChannelPipeline::build() {
         return inference_->submit(std::move(frame));
     };
     if (source_type == "pull_stream") {
-        video_source_ = std::make_unique<PullStreamThread>(pull_cfg, *enc_queue_, submit_inference, frame_pool_);
+        packet_queue_ = std::make_unique<BlockingQueue<StreamMessage>>(4);
+        puller_ = std::make_unique<PullStreamThread>(pull_cfg, *packet_queue_, source_running_,
+                                                   reconnect_generation_);
+        decoder_ = std::make_unique<DecodeThread>(pull_cfg, *packet_queue_, *enc_queue_, submit_inference,
+                                                source_running_, reconnect_generation_);
     } else {
         video_source_ = std::make_unique<CaptureThread>(camera_cfg, *enc_queue_, submit_inference, frame_pool_);
     }
@@ -274,16 +279,35 @@ void ChannelPipeline::build() {
 }
 
 void ChannelPipeline::start() {
-    if (stopped_) {
+    if (stopped_ || (packet_queue_ && packet_queue_->is_closed())) {
         throw std::runtime_error("ChannelPipeline cannot be restarted after stop: " + channel_id_);
     }
+    if (source_started_) return;
     try {
         std::cout << "[ChannelPipeline] starting channel=" << channel_id_ << "\n" << std::flush;
         streamer_->start();
         encoder_->start();
         inference_->start();
-        video_source_->start();
+        // 提前记录，确保第二条线程创建失败时，catch 中的 stop 能回收第一条。
         source_started_ = true;
+        if (puller_) {
+            source_running_ = true;
+            auto run_worker = [this](auto* worker, const char* name) {
+                try {
+                    worker->run();
+                } catch (const std::exception& e) {
+                    std::cerr << "[channel=" << channel_id_ << "] [" << name << "] "
+                              << e.what() << '\n';
+                }
+                // 任一 worker 退出，统一取消另一条线程的网络等待或队列等待。
+                source_running_ = false;
+                packet_queue_->close();
+            };
+            decode_thread_ = std::thread(run_worker, decoder_.get(), "Decode");
+            pull_thread_ = std::thread(run_worker, puller_.get(), "Pull");
+        } else {
+            video_source_->start();
+        }
     } catch (...) {
         stop();
         throw;
@@ -292,7 +316,16 @@ void ChannelPipeline::start() {
 
 void ChannelPipeline::stop_source() {
     if (!source_started_) return;
-    video_source_->stop();
+    if (puller_) {
+        source_running_ = false; // FFmpeg interrupt_callback 中断网络 I/O。
+        packet_queue_->close(); // 先唤醒 push/pop，再 join，避免满队列导致死锁。
+        if (pull_thread_.joinable()) pull_thread_.join();
+        if (decode_thread_.joinable()) decode_thread_.join();
+        StreamMessage discarded;
+        while (packet_queue_->pop(discarded, 0)) {}
+    } else {
+        video_source_->stop();
+    }
     source_started_ = false;
 }
 

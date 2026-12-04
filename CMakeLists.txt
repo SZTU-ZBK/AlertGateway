@@ -71,6 +71,7 @@ set(SOURCES
     src/app/ChannelPipeline.cpp
     src/capture/CaptureThread.cpp
     src/capture/PullStreamThread.cpp
+    src/capture/DecodeThread.cpp
     src/infer/NpuInferenceScheduler.cpp
     src/infer/RknnNpuExecutor.cpp
     src/infer/ChannelInference.cpp
