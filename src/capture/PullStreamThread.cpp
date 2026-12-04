@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cmath>
 #include <algorithm>
+#include <sstream>
+#include "common/LatencyStats.hpp"
 
 #include "im2d.h"
 #include "rga.h"
@@ -87,22 +89,7 @@ void PullStreamThread::run() {
     int video_stream_idx = -1;
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
-    uint64_t decoded_frames = 0;
-    uint64_t enc_pushed = 0;
-    uint64_t enc_dropped = 0;
-    uint64_t infer_submitted = 0;
-    uint64_t infer_rejected = 0;
-    uint64_t paced_dropped = 0;
-    uint64_t read_us = 0;
-    uint64_t read_calls = 0;
-    uint64_t decode_send_us = 0;
-    uint64_t decode_send_packets = 0;
-    uint64_t decode_receive_us = 0;
-    uint64_t decode_frames = 0;
-    uint64_t resize_us = 0;
-    uint64_t resize_frames = 0;
-    uint64_t enqueue_us = 0;
-    uint64_t enqueue_frames = 0;
+    latency::Stats read_time, decode_latency, resize_time, dispatch_time, total_time;
     int mismatch_count = 0;
     int warn_count = 0;
     auto stats_t = std::chrono::steady_clock::now();
@@ -265,13 +252,14 @@ void PullStreamThread::run() {
         int64_t source_pts_origin_ms = AV_NOPTS_VALUE;
         int64_t last_media_pts_ms = AV_NOPTS_VALUE;
         bool pending_packet = false;
+        latency::TimePoint packet_read_started;
+        latency::PtsTracker decode_pending; // 重连后原始 PTS 可能从零开始，不能跨解码器匹配。
         while (running_) {
-            const auto read_started = std::chrono::steady_clock::now();
-            if (!pending_packet) ret = av_read_frame(format_ctx, packet);
-            else ret = 0;  //从解开的封装里读取packet，解封装的过程是将封装格式（如MP4、MKV、RTSP等）中的数据解析出来，得到原始的音视频数据包。这个函数会阻塞直到读取到一个完整的packet或者发生错误。
-            read_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - read_started).count());
-            ++read_calls;
+            if (!pending_packet) {
+                packet_read_started = latency::Clock::now();
+                ret = av_read_frame(format_ctx, packet);
+                read_time.add(packet_read_started); // 包含等待网络/输入数据，不是单向网络传输延迟。
+            } else ret = 0; // EAGAIN 重试不算一次 read 调用。
             if (ret < 0) {
                 // 读取完毕或出错，触发重连
                 char err_buf[256];
@@ -281,12 +269,13 @@ void PullStreamThread::run() {
             }
 
             if (packet->stream_index == video_stream_idx) {
-                const auto decode_send_started = std::chrono::steady_clock::now();
+                const auto decode_send_started = latency::Clock::now();
                 ret = avcodec_send_packet(codec_ctx, packet); //把packet送入解码器，解码器会将其放入内部队列中等待解码
-                decode_send_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - decode_send_started).count());
-                ++decode_send_packets;
                 pending_packet = ret == AVERROR(EAGAIN);
+                if (ret == 0) {
+                    if (packet->pts != AV_NOPTS_VALUE)
+                        decode_pending.submit(packet->pts, decode_send_started, packet_read_started);
+                }
                 if (ret < 0 && !pending_packet) {
                     std::cerr << "[PullStream] avcodec_send_packet error: " << ret << "\n" << std::flush;
                     av_packet_unref(packet);
@@ -294,12 +283,15 @@ void PullStreamThread::run() {
                 }
 
                 for (;;) {
-                    const auto decode_receive_started = std::chrono::steady_clock::now();
                     const int receive_ret = avcodec_receive_frame(codec_ctx, frame); //  取出解码图像
-                    decode_receive_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - decode_receive_started).count());
+                    const auto received_at = latency::Clock::now();
                     if (receive_ret != 0) break; // AVERROR(EAGAIN) 或 AVERROR_EOF，表示没有更多帧可接收，打断循环
-                    ++decode_frames;
+                    // 使用未归一化的原始 PTS；不拿媒体时间戳直接减单调时钟。
+                    const int64_t output_pts = frame->pts != AV_NOPTS_VALUE
+                        ? frame->pts : frame->best_effort_timestamp;
+                    latency::TimePoint frame_started;
+                    const bool matched = decode_pending.complete(output_pts, received_at, decode_latency,
+                                                                 &frame_started);
                     int w = frame->width;
                     int h = frame->height;
                     if (w != cfg_.width || h != cfg_.height || (w & 1) || (h & 1)) {
@@ -311,11 +303,9 @@ void PullStreamThread::run() {
                         av_frame_unref(frame);
                         continue;
                     }
-                    ++decoded_frames;
 
                     frame_index++;
                     if (frame_step > 1 && (frame_index % frame_step != 0)) {
-                        ++paced_dropped;
                         av_frame_unref(frame);
                         continue;
                     }
@@ -391,8 +381,8 @@ void PullStreamThread::run() {
                         const int src_vstride = static_cast<int>(layer.planes[1].offset / plane.pitch);
                         // 复制到应用自己的缓冲，避免叠框修改解码器的参考帧。
                         MppBuffer output_buffer = nullptr; //输出的buffer句柄由MPP创建
-                        if (mpp_buffer_get(output_buffer_group_, &output_buffer, frame_size) != MPP_OK ||
-                            !output_buffer) {
+                        const MPP_RET buffer_ret = mpp_buffer_get(output_buffer_group_, &output_buffer, frame_size);
+                        if (buffer_ret != MPP_OK || !output_buffer) {
                             std::cerr << log_tag() << "[PullStream] DRM output buffer allocation failed\n";
                             av_frame_unref(frame);
                             continue;
@@ -402,9 +392,7 @@ void PullStreamThread::run() {
                         const auto resize_started = std::chrono::steady_clock::now();
                         const bool rga_ok = rga_resize_fd(src_fd, src_stride, src_vstride, dst_fd, dst_stride,
                                                          w, h, output_width, output_height);
-                        resize_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - resize_started).count());
-                        ++resize_frames;
+                        resize_time.add(resize_started);
                         if (!rga_ok) {
                             mpp_buffer_put(output_buffer);
                             av_frame_unref(frame);
@@ -427,42 +415,27 @@ void PullStreamThread::run() {
                     // 拉流/解码偶发 burst 不应因容量为 1 的队列立即丢掉编码帧；
                     // 有界等待仍可在编码真正卡住时避免无限阻塞。
                     if (running_) {
-                        const auto enqueue_started = std::chrono::steady_clock::now();
-                        if (enc_queue_.push(frame_obj, 100)) ++enc_pushed; //队列内自带锁，满了最多等待100ms
-                        else ++enc_dropped;
-                        if (submit_inference_(std::move(frame_obj))) {
-                            ++infer_submitted;
-                        } else {
-                            ++infer_rejected;
-                        }
-                        enqueue_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - enqueue_started).count());
-                        ++enqueue_frames;
+                        const auto dispatch_started = latency::Clock::now();
+                        enc_queue_.push(frame_obj, 100);
+                        submit_inference_(std::move(frame_obj));
+                        const auto dispatched_at = latency::Clock::now();
+                        dispatch_time.add(dispatch_started, dispatched_at);
+                        // 对应输入包开始读取 -> 本帧解码、缩放及分发结束。
+                        if (matched) total_time.add(frame_started, dispatched_at);
                     }
 
                     auto now = std::chrono::steady_clock::now();
                     const double elapsed = std::chrono::duration<double>(now - stats_t).count();
                     if (elapsed >= 10.0) {
-                        std::cout << "[PullStats] channel=" << cfg_.channel_id
-                                  << " input_fps=" << (decoded_frames / elapsed)
-                                  << " decoded=" << decoded_frames
-                                  << " enc_push=" << enc_pushed
-                                  << " enc_drop=" << enc_dropped
-                                  << " infer_submit=" << infer_submitted
-                                  << " infer_reject=" << infer_rejected
-                                  << " pace_drop=" << paced_dropped
-                                  << " read_avg_ms=" << (read_calls == 0 ? 0.0 : read_us / 1000.0 / read_calls)
-                                  << " decode_send_avg_ms=" << (decode_send_packets == 0 ? 0.0 : decode_send_us / 1000.0 / decode_send_packets)
-                                  << " decode_receive_avg_ms=" << (decode_frames == 0 ? 0.0 : decode_receive_us / 1000.0 / decode_frames)
-                                  << " resize_avg_ms=" << (resize_frames == 0 ? 0.0 : resize_us / 1000.0 / resize_frames)
-                                  << " enqueue_avg_ms=" << (enqueue_frames == 0 ? 0.0 : enqueue_us / 1000.0 / enqueue_frames)
-                                  << " enc_queue=" << enc_queue_.size()
-                                  << "\n" << std::flush;
-                        decoded_frames = enc_pushed = enc_dropped = 0;
-                        infer_submitted = infer_rejected = paced_dropped = 0;
-                        read_us = read_calls = decode_send_us = decode_send_packets = 0;
-                        decode_receive_us = decode_frames = 0;
-                        resize_us = resize_frames = enqueue_us = enqueue_frames = 0;
+                        std::ostringstream log;
+                        log << "[Pull] channel=" << cfg_.channel_id << " avg";
+                        total_time.write(log, "total");
+                        read_time.write(log, "read");
+                        decode_latency.write(log, "decode");
+                        resize_time.write(log, "resize");
+                        dispatch_time.write(log, "dispatch");
+                        latency::write_line(log.str());
+                        read_time = decode_latency = resize_time = dispatch_time = total_time = {};
                         stats_t = now;
                     }
                 }

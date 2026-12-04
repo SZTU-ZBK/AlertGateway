@@ -265,51 +265,12 @@ bool NpuInferenceScheduler::select_job_locked(PendingJob* job, Clock::time_point
     return false;
 }
 
-void NpuInferenceScheduler::emit_stats_if_due_locked(Clock::time_point now) {
+void NpuInferenceScheduler::reset_stats_if_due_locked(Clock::time_point now) {
     if (stats_window_started_at_ == Clock::time_point{} ||
         now - stats_window_started_at_ < std::chrono::seconds(config_.stats_interval_sec)) {
         return;
     }
-    NpuSchedulerStats snapshot = stats_;
-    snapshot.npu_avg_ms = average(npu_samples_);
-    snapshot.npu_p95_ms = percentile95(npu_samples_);
-    snapshot.queue_wait_avg_ms = average(queue_wait_samples_);
-    snapshot.queue_wait_p95_ms = percentile95(queue_wait_samples_);
-    snapshot.e2e_p95_ms = percentile95(e2e_samples_);
-    const float elapsed_sec = std::chrono::duration<float>(now - stats_window_started_at_).count();
-    snapshot.busy_ratio = busy_ms_ / std::max(1.0f, elapsed_sec * 1000.0f * std::max<size_t>(1, executors_.size()));
-    snapshot.channels.reserve(channels_.size());
-    for (const auto& id : channel_order_) {
-        const auto it = channels_.find(id);
-        if (it == channels_.end()) continue;
-        NpuChannelStats channel = it->second.stats;
-        channel.actual_fps = channel.completed / std::max(0.001f, elapsed_sec);
-        channel.npu_avg_ms = average(it->second.npu_samples);
-        channel.npu_p95_ms = percentile95(it->second.npu_samples);
-        channel.queue_wait_avg_ms = average(it->second.queue_wait_samples);
-        channel.queue_wait_p95_ms = percentile95(it->second.queue_wait_samples);
-        channel.e2e_p95_ms = percentile95(it->second.e2e_samples);
-        snapshot.channels.push_back(std::move(channel));
-    }
-    std::cout << std::fixed << std::setprecision(2)
-              << "[NpuScheduler] global dispatched=" << snapshot.dispatched
-              << " completed=" << snapshot.completed
-              << " npu_avg_ms=" << snapshot.npu_avg_ms
-              << " npu_p95_ms=" << snapshot.npu_p95_ms
-              << " busy_ratio=" << snapshot.busy_ratio
-              << " queue_wait_p95_ms=" << snapshot.queue_wait_p95_ms
-              << " stale_dropped=" << snapshot.stale_dropped << "\n";
-    for (const auto& channel : snapshot.channels) {
-        std::cout << "[NpuScheduler] channel=" << channel.channel_id
-                  << " target=" << channels_.at(channel.channel_id).config.target_infer_fps
-                  << " actual=" << channel.actual_fps
-                  << " mailbox_replaced=" << channel.mailbox_replaced
-                  << " throttled=" << channel.throttled
-                  << " stale_dropped=" << channel.stale_dropped
-                  << " wait_p95_ms=" << channel.queue_wait_p95_ms
-                  << " e2e_p95_ms=" << channel.e2e_p95_ms
-                  << " failures=" << channel.failed << "\n";
-    }
+    // 阶段耗时统一由 ChannelInference 输出，调度器只维护统计窗口。
     stats_ = {};
     stats_.channels.clear();
     for (auto& [_, state] : channels_) {
@@ -341,7 +302,7 @@ void NpuInferenceScheduler::run(size_t worker_index) {
                 if (stop_requested_) {
                     return;
                 }
-                emit_stats_if_due_locked(Clock::now());
+                reset_stats_if_due_locked(Clock::now());
                 Clock::time_point wake_at;
                 if (select_job_locked(&job, &wake_at)) {
                     executor = executors_[worker_index];

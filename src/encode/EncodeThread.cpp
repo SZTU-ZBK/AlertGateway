@@ -9,6 +9,8 @@
 #include <vector>
 #include <deque>
 #include <chrono>
+#include <sstream>
+#include "common/LatencyStats.hpp"
 #include "mpp_meta.h"
 #include "im2d.h"
 #include "rga.h"
@@ -495,12 +497,8 @@ void EncodeThread::run() {
     // 绿色在BT.601 YCbCr下对应：Y=145, Cb=54, Cr=34
     constexpr uint8_t BOX_Y = 145, BOX_U = 54, BOX_V = 34;
 
-    uint64_t input_frames = 0;
-    uint64_t encoded_packets = 0;
-    uint64_t encoded_bytes = 0;
-    uint64_t out_dropped = 0;
-    uint64_t put_failures = 0;
-    uint64_t processing_us = 0;
+    latency::Stats copy_time, draw_time, encode_latency, total_time;
+    latency::PtsTracker encode_pending;
     std::deque<Frame> alignment_frames;
     auto stats_t = std::chrono::steady_clock::now();
 
@@ -513,7 +511,6 @@ void EncodeThread::run() {
         alignment_frames.pop_front();
         if (frame.empty()) continue;
         const auto frame_t = std::chrono::steady_clock::now();
-        ++input_frames;
 
         // 上游负责提供与编码配置匹配的紧凑 NV12 DMA buffer。
         if (frame.buffer_fd() < 0 || frame.pixel_format != PixelFormat::NV12 ||
@@ -528,7 +525,9 @@ void EncodeThread::run() {
         MppBuffer frame_buf = frame.dma_buffer->buffer;
         std::shared_ptr<MppBufferHolder> drawing_buffer;
         if (!display.detections.empty()) {
+            const auto copy_started = latency::Clock::now();
             drawing_buffer = copy_for_drawing(frame);
+            copy_time.add(copy_started); // 包含缓冲分配和同步 RGA 复制。
             if (!drawing_buffer) continue;
             frame_buf = drawing_buffer->buffer;
             auto* drm_ptr = static_cast<uint8_t*>(mpp_buffer_get_ptr(frame_buf));
@@ -536,8 +535,10 @@ void EncodeThread::run() {
                 std::cerr << "[Encode] drawing buffer has no CPU mapping\n";
                 continue;
             }
+            const auto draw_started = latency::Clock::now();
             const MPP_RET sync_ret = mpp_buffer_sync_begin(frame_buf);
             if (sync_ret != MPP_OK) {
+                draw_time.add(draw_started);
                 std::cerr << "[Encode] drawing buffer sync begin failed: " << sync_ret << "\n";
                 continue;
             }
@@ -563,6 +564,7 @@ void EncodeThread::run() {
             }
 
             const MPP_RET sync_end_ret = mpp_buffer_sync_end(frame_buf);
+            draw_time.add(draw_started); // CPU 画框/文字，包含前后 DMA cache 同步。
             if (sync_end_ret != MPP_OK) {
                 std::cerr << "[Encode] drawing buffer sync end failed: " << sync_end_ret << "\n";
                 continue;
@@ -589,19 +591,23 @@ void EncodeThread::run() {
         mpp_frame_set_eos(mpp_frame,        0);
 
         // 把这一帧真正"喂"给硬件编码器
-        ret = mpi_->encode_put_frame(ctx_, mpp_frame);//阻塞调用，只有硬件编码器完成了这一帧的读取，不再需要该buffer之后才会返回
+        const auto submitted_at = latency::Clock::now();
+        ret = mpi_->encode_put_frame(ctx_, mpp_frame);
         // 销毁 MppFrame 这个"描述符"对象
         mpp_frame_deinit(&mpp_frame); // 释放描述符引用，源 Frame 或 drawing_buffer 仍持有 buffer
         if (ret != MPP_OK) {
             std::cerr << "[Encode] encode_put_frame failed: " << ret << "\n";
-            ++put_failures;
             continue;
         }
+        encode_pending.submit(frame.pts_ms, submitted_at, frame_t);
         frame_idx_++;
 
         // 编码器内部有流水线缓冲，一次put不一定对应一次get，循环取干净避免包积压
         MppPacket packet = nullptr;
-        while (mpi_->encode_get_packet(ctx_, &packet) == MPP_OK && packet) {
+        for (;;) {
+            const MPP_RET get_ret = mpi_->encode_get_packet(ctx_, &packet);
+            const auto received_at = latency::Clock::now();
+            if (get_ret != MPP_OK || !packet) break;
             EncodedPacket ep;
             ep.pts = mpp_packet_get_pts(packet);
             ep.dts = mpp_packet_get_dts(packet);
@@ -624,38 +630,31 @@ void EncodeThread::run() {
                 packet = nullptr;
                 continue;
             }
+            // 分片输出只在最后一片完成时记一次逐帧延迟，不拿其他帧的包凑数。
+            latency::TimePoint frame_started;
+            const bool completed = !mpp_packet_is_partition(packet) || mpp_packet_is_eoi(packet);
+            const bool matched = completed && encode_pending.complete(ep.pts, received_at, encode_latency,
+                                                                      &frame_started);
             ep.data.assign(static_cast<uint8_t*>(data),
                            static_cast<uint8_t*>(data) + len);
-            ++encoded_packets;
-            encoded_bytes += len;
             mpp_packet_deinit(&packet);
-            if (!out_queue_.push(std::move(ep), 0)) ++out_dropped; //非阻塞，允许丢帧
+            out_queue_.push(std::move(ep), 0); // 非阻塞，允许丢帧。
+            // 取出该输入帧之后 -> 对应完整编码输出的复制、推流入队结束。
+            if (matched) total_time.add(frame_started);
             packet = nullptr;
         }
 
-        processing_us += static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - frame_t).count());
         auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - stats_t).count();
         if (elapsed >= 10.0) {
-            const double avg_ms = input_frames == 0 ? 0.0
-                : (processing_us / 1000.0) / static_cast<double>(input_frames);
-            std::cerr << "[EncodeStats] channel=" << cfg_.channel_id
-                      << " input_fps=" << (input_frames / elapsed)
-                      << " packet_fps=" << (encoded_packets / elapsed)
-                      << " bitrate_kbps=" << (encoded_bytes * 8.0 / elapsed / 1000.0)
-                      << " avg_process_ms=" << avg_ms
-                      << " put_fail=" << put_failures
-                      << " out_drop=" << out_dropped
-                      << " queue=" << out_queue_.size()
-                      << " frame_id=" << frame.frame_id
-                      << " det_frame_id=" << display.detection_frame_id
-                      << " pts_delta_ms=" << display.pts_delta_ms
-                      << " active_tracks=" << display.active_tracks
-                      << "\n" << std::flush;
-            input_frames = encoded_packets = encoded_bytes = out_dropped = put_failures = 0;
-            processing_us = 0;
+            std::ostringstream log;
+            log << "[Encode] channel=" << cfg_.channel_id << " avg";
+            total_time.write(log, "total");
+            copy_time.write(log, "copy");
+            draw_time.write(log, "draw");
+            encode_latency.write(log, "encode");
+            latency::write_line(log.str());
+            copy_time = draw_time = encode_latency = total_time = {};
             stats_t = now;
         }
     }

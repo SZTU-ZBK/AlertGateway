@@ -6,8 +6,12 @@
 #include <algorithm>
 #include <map>
 #include <ctime>
+#include <sstream>
 #include <nlohmann/json.hpp>
 using json = nlohmann::json;
+namespace {
+constexpr auto kInferLogInterval = std::chrono::seconds(10);
+}
 // 只保存引用/配置，不做任何 RKNN 或线程相关的初始化——真正的初始化都推迟到 start()，
 // 这样构造对象本身不会失败，失败（模型加载不了等）统一在 start() 里抛异常处理。
 ChannelInference::ChannelInference(const ModelConfig& model_cfg,
@@ -26,6 +30,8 @@ ChannelInference::~ChannelInference() { stop(); }
 // 调度模式只注册通道与结果回调；非调度模式初始化模型并启动本地线程。
 // 视频输入必须在 start() 成功后启动。
 void ChannelInference::start() {
+    last_infer_log_time_ = std::chrono::steady_clock::now();
+    prepare_time_ = npu_time_ = post_time_ = total_time_ = {};
     if (npu_scheduler_) {
         if (!npu_scheduler_->is_running()) {
             throw std::runtime_error("ChannelInference: NPU scheduler is not running");
@@ -91,16 +97,9 @@ void ChannelInference::on_scheduled_result(const NpuInferenceResult& result) {
     if (!running_ || !result.success) return;
     shared_dets_.update(result.detections, result.frame_id, result.pts_ms,
                         result.frame_width, result.frame_height);
-    std::cout << "[Infer] channel=" << cfg_.channel_id
-              << " scheduler preprocess:" << result.preprocess_ms
-              << " cpy:" << result.input_sync_ms
-              << " npu:" << result.npu_ms
-              << " cnv:" << result.output_postprocess_ms
-              << " total:" << (result.preprocess_ms + result.input_sync_ms +
-                                result.npu_ms + result.output_postprocess_ms)
-              << " ms objs:" << result.detections.size() << "\n" << std::flush;
-
     const auto now = std::chrono::steady_clock::now();
+    record_timings(result.preprocess_ms, result.input_sync_ms, result.npu_ms,
+                   result.output_postprocess_ms);
     if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report_time_).count() <
         det_cfg_.report_interval_sec) {
         return;
@@ -111,6 +110,25 @@ void ChannelInference::on_scheduled_result(const NpuInferenceResult& result) {
         last_summary_key_ = key;
         mqtt_queue_.push({cfg_.channel_id, mqtt_topic_, summarize(result.detections)}, 100);
     }
+}
+
+// 每通道每 10 秒输出窗口平均值；准备阶段包含预处理和输入 cache 同步。
+void ChannelInference::record_timings(double preprocess_ms, double sync_ms, double npu_ms, double post_ms) {
+    prepare_time_.add_ms(preprocess_ms + sync_ms);
+    npu_time_.add_ms(npu_ms);
+    post_time_.add_ms(post_ms);
+    total_time_.add_ms(preprocess_ms + sync_ms + npu_ms + post_ms);
+    const auto now = latency::Clock::now();
+    if (now - last_infer_log_time_ < kInferLogInterval) return;
+    std::ostringstream log;
+    log << "[Infer] channel=" << cfg_.channel_id << " avg";
+    total_time_.write(log, "total");
+    prepare_time_.write(log, "prepare");
+    npu_time_.write(log, "npu");
+    post_time_.write(log, "post");
+    latency::write_line(log.str());
+    prepare_time_ = npu_time_ = post_time_ = total_time_ = {};
+    last_infer_log_time_ = now;
 }
 
 // 把 cfg_.path 指向的 .rknn 文件读进内存，初始化 RKNN 运行时，并完成三件事：
@@ -424,11 +442,8 @@ void ChannelInference::run() {
             }
             auto t4 = clk::now();
 
-            auto ms = [](auto a, auto b){ return std::chrono::duration<float,std::milli>(b-a).count(); };
-            std::cout << "[Infer] channel=" << cfg_.channel_id
-                      << " preprocess:" << ms(t0,t1) << " cpy:" << ms(t1,t2)
-                      << " npu:" << ms(t2,t3) << " cnv:" << ms(t3,t4)
-                      << " total:" << ms(t0,t4) << " ms objs:" << last_detections.size() << "\n" << std::flush;
+            auto ms = [](auto a, auto b){ return std::chrono::duration<double,std::milli>(b-a).count(); };
+            record_timings(ms(t0,t1), ms(t1,t2), ms(t2,t3), ms(t3,t4));
 
             shared_dets_.update(last_detections, frame.frame_id, frame.pts_ms,
                                 frame.width, frame.height);

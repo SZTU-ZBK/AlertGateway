@@ -108,7 +108,7 @@ private:
     bool select_job_locked(PendingJob* job,
                            std::chrono::steady_clock::time_point* wake_at);
     void drop_stale_locked(std::chrono::steady_clock::time_point now);
-    void emit_stats_if_due_locked(std::chrono::steady_clock::time_point now);
+    void reset_stats_if_due_locked(std::chrono::steady_clock::time_point now);
 
     NpuSchedulerConfig config_;
     mutable std::mutex mutex_;

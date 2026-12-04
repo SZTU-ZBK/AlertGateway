@@ -15,6 +15,7 @@
 #include "infer/RockchipYoloPostprocess.hpp"
 #include "infer/YoloPostprocess.hpp"
 #include "infer/NpuInferenceScheduler.hpp"
+#include "common/LatencyStats.hpp"
 
 struct ModelConfig {
     std::string channel_id = "single";
@@ -76,6 +77,7 @@ public:
 private:
     void run();
     void on_scheduled_result(const NpuInferenceResult& result);
+    void record_timings(double preprocess_ms, double sync_ms, double npu_ms, double post_ms);
     bool load_model();
     std::string summarize(const std::vector<Detection>& dets);
     std::string summary_key(const std::vector<Detection>& dets);
@@ -104,4 +106,6 @@ private:
     rknn_tensor_mem* input_mem_ = nullptr;
     std::string last_summary_key_;
     std::chrono::steady_clock::time_point last_report_time_;
+    std::chrono::steady_clock::time_point last_infer_log_time_;
+    latency::Stats prepare_time_, npu_time_, post_time_, total_time_;
 };
