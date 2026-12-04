@@ -6,8 +6,11 @@
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <pthread.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <utility>
 
 struct NpuInferenceScheduler::PostJob {
@@ -47,6 +50,15 @@ struct NpuInferenceScheduler::PendingJob {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+void name_worker(const char* role, size_t index) {
+    const std::string name = std::string(role) + "-" + std::to_string(index);
+    const int error = pthread_setname_np(pthread_self(), name.c_str());
+    std::ostringstream log;
+    log << "[Thread] name=" << name << " tid=" << syscall(SYS_gettid);
+    if (error != 0) log << " setname_error=" << error;
+    latency::write_line(log.str());
+}
 
 void append_sample(std::vector<float>* samples, float value) {
     constexpr size_t kMaxSamples = 512;
@@ -379,6 +391,7 @@ void NpuInferenceScheduler::discard_post_jobs_locked(ChannelState& state) {
 }
 
 void NpuInferenceScheduler::run(size_t worker_index) {
+    name_worker("npu", worker_index);
     for (;;) {
         PendingJob job;
         {
@@ -437,6 +450,7 @@ void NpuInferenceScheduler::run(size_t worker_index) {
 }
 
 void NpuInferenceScheduler::run_postprocess(size_t worker_index) {
+    name_worker("post", worker_index);
     for (;;) {
         PostJob job;
         Clock::time_point dequeued_at;
