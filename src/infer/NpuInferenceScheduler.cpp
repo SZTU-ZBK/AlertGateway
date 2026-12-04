@@ -1,12 +1,22 @@
 #include "infer/NpuInferenceScheduler.hpp"
+#include "common/BlockingQueue.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
+
+struct NpuInferenceScheduler::PostJob {
+    NpuInferenceResult result;
+    Completion completion;
+    size_t slot;
+    std::chrono::steady_clock::time_point submitted_at;
+    std::chrono::steady_clock::time_point queued_at;
+};
 
 struct NpuInferenceScheduler::ChannelState {
     NpuChannelConfig config;
@@ -14,9 +24,10 @@ struct NpuInferenceScheduler::ChannelState {
     std::optional<Frame> latest_frame;
     std::chrono::steady_clock::time_point latest_submitted_at{};
     std::chrono::steady_clock::time_point next_eligible_at{};
-    bool running = false;
+    bool running = false; // 仅表示该通道正在执行 NPU 推理。
+    std::unique_ptr<BlockingQueue<PostJob>> post_queue;
+    bool post_running = false; // 包括该通道的结果回调。
     bool registered = true;
-    size_t callbacks_in_flight = 0;
     NpuChannelStats stats;
     std::vector<float> npu_samples;
     std::vector<float> queue_wait_samples;
@@ -26,10 +37,12 @@ struct NpuInferenceScheduler::ChannelState {
 struct NpuInferenceScheduler::PendingJob {
     NpuChannelConfig channel;
     Frame frame;
+    size_t slot = 0;
     Completion completion;
     std::chrono::steady_clock::time_point submitted_at{};
     std::chrono::steady_clock::time_point dispatched_at{};
 };
+
 
 namespace {
 
@@ -58,7 +71,11 @@ float percentile95(std::vector<float> values) {
 }  // namespace
 
 NpuInferenceScheduler::NpuInferenceScheduler(NpuSchedulerConfig config)
-    : config_(std::move(config)) {}
+    : config_(std::move(config)) {
+    if (config_.postprocess_workers <= 0 || config_.postprocess_queue_capacity <= 0 ||
+        config_.stats_interval_sec <= 0)
+        throw std::invalid_argument("Invalid NPU/postprocess worker configuration");
+}
 
 NpuInferenceScheduler::~NpuInferenceScheduler() {
     stop();
@@ -68,14 +85,39 @@ void NpuInferenceScheduler::set_executor(Executor executor) {
     set_executors({std::move(executor)});
 }
 
+// 保留同步模拟执行器入口；生产路径使用显式拆分的 set_pipeline。
 void NpuInferenceScheduler::set_executors(std::vector<Executor> executors) {
-    if (executors.empty() || executors.size() > 3 ||
-        std::any_of(executors.begin(), executors.end(), [](const Executor& executor) { return !executor; })) {
-        throw std::invalid_argument("NpuInferenceScheduler requires one to three valid executors");
+    std::vector<InferExecutor> infer;
+    for (auto& executor : executors) {
+        if (!executor) throw std::invalid_argument("Empty NPU executor");
+        infer.push_back([executor = std::move(executor)](const NpuChannelConfig& c, const Frame& f,
+                                                        NpuOutputBuffer&) { return executor(c, f); });
     }
+    std::vector<Postprocessor> post(config_.postprocess_workers,
+                                    [](NpuOutputBuffer&, NpuInferenceResult&) {});
+    std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
+    for (int i = 0; i < config_.postprocess_workers + config_.postprocess_queue_capacity; ++i)
+        buffers.push_back(std::make_unique<NpuOutputBuffer>());
+    set_pipeline(std::move(infer), std::move(post), std::move(buffers));
+}
+
+void NpuInferenceScheduler::set_pipeline(std::vector<InferExecutor> executors,
+                                        std::vector<Postprocessor> postprocessors,
+                                        std::vector<std::unique_ptr<NpuOutputBuffer>> buffers) {
+    if (executors.empty() || executors.size() > 3 ||
+        std::any_of(executors.begin(), executors.end(), [](const auto& f) { return !f; }) ||
+        postprocessors.size() != static_cast<size_t>(config_.postprocess_workers) ||
+        std::any_of(postprocessors.begin(), postprocessors.end(), [](const auto& f) { return !f; }) ||
+        buffers.empty() ||
+        std::any_of(buffers.begin(), buffers.end(), [](const auto& p) { return !p; }))
+        throw std::invalid_argument("Invalid NPU/postprocess pipeline or output pool");
     std::lock_guard<std::mutex> lock(mutex_);
     if (worker_running_) throw std::logic_error("Cannot change running NPU executors");
     executors_ = std::move(executors);
+    postprocessors_ = std::move(postprocessors);
+    output_buffers_ = std::move(buffers);
+    free_slots_.clear();
+    for (size_t i = 0; i < output_buffers_.size(); ++i) free_slots_.push_back(i);
 }
 
 void NpuInferenceScheduler::register_channel(NpuChannelConfig channel, Completion completion) {
@@ -88,6 +130,7 @@ void NpuInferenceScheduler::register_channel(NpuChannelConfig channel, Completio
     }
     const std::string channel_id = channel.channel_id;
     ChannelState state;
+    state.post_queue = std::make_unique<BlockingQueue<PostJob>>(config_.postprocess_queue_capacity);
     state.stats.channel_id = channel_id;
     state.config = std::move(channel);
     state.completion = std::move(completion);
@@ -103,18 +146,21 @@ void NpuInferenceScheduler::unregister_channel(const std::string& channel_id) {
     it->second.registered = false;
     it->second.latest_frame.reset();
     it->second.completion = {};
+    discard_post_jobs_locked(it->second);
     wakeup_.notify_all();
     wakeup_.wait(lock, [&] {
         const auto current = channels_.find(channel_id);
         return current == channels_.end() ||
-               (!current->second.running && current->second.callbacks_in_flight == 0);
+               (!current->second.running && !current->second.post_running);
     });
     channels_.erase(channel_id);
     channel_order_.erase(std::remove(channel_order_.begin(), channel_order_.end(), channel_id), channel_order_.end());
     if (channel_order_.empty()) {
         next_round_robin_index_ = 0;
+        next_post_channel_index_ = 0;
     } else {
         next_round_robin_index_ %= channel_order_.size();
+        next_post_channel_index_ %= channel_order_.size();
     }
     wakeup_.notify_all();
 }
@@ -131,12 +177,13 @@ bool NpuInferenceScheduler::submit(const std::string& channel_id, Frame frame) {
         ++state.stats.mailbox_replaced;
         ++stats_.mailbox_replaced;
     }
-    if (state.running || Clock::now() < state.next_eligible_at) {
+    if (state.running || state.post_queue->size() >= static_cast<size_t>(config_.postprocess_queue_capacity) ||
+        Clock::now() < state.next_eligible_at) {
         ++state.stats.throttled;
     }
     state.latest_frame = std::move(frame);
     state.latest_submitted_at = Clock::now();
-    wakeup_.notify_one();
+    wakeup_.notify_all();
     return true;
 }
 
@@ -149,6 +196,8 @@ void NpuInferenceScheduler::start() {
     worker_running_ = true;
     stats_window_started_at_ = Clock::now();
     try {
+        for (size_t index = 0; index < postprocessors_.size(); ++index)
+            post_workers_.emplace_back(&NpuInferenceScheduler::run_postprocess, this, index);
         for (size_t index = 0; index < executors_.size(); ++index) {
             workers_.emplace_back(&NpuInferenceScheduler::run, this, index);
         }
@@ -158,8 +207,10 @@ void NpuInferenceScheduler::start() {
         lock.unlock();
         wakeup_.notify_all();
         for (auto& worker : workers_) worker.join();
+        for (auto& worker : post_workers_) worker.join();
         lock.lock();
         workers_.clear();
+        post_workers_.clear();
         worker_running_ = false;
         throw;
     }
@@ -171,12 +222,17 @@ void NpuInferenceScheduler::stop() {
         if (!worker_running_) return;
         accepting_ = false;
         stop_requested_ = true;
-        for (auto& [_, state] : channels_) state.latest_frame.reset();
+        for (auto& [_, state] : channels_) {
+            state.latest_frame.reset();
+            discard_post_jobs_locked(state);
+        }
     }
     wakeup_.notify_all();
     for (auto& worker : workers_) worker.join();
+    for (auto& worker : post_workers_) worker.join();
     std::lock_guard<std::mutex> lock(mutex_);
     workers_.clear();
+    post_workers_.clear();
     worker_running_ = false;
 }
 
@@ -188,10 +244,13 @@ bool NpuInferenceScheduler::is_running() const {
 NpuSchedulerStats NpuInferenceScheduler::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     NpuSchedulerStats snapshot = stats_;
+    snapshot.post_active = post_active_;
+    snapshot.buffers_in_use = output_buffers_.size() - free_slots_.size();
     snapshot.channels.reserve(channels_.size());
     for (const auto& id : channel_order_) {
         const auto it = channels_.find(id);
         if (it != channels_.end()) {
+            snapshot.post_queued += it->second.post_queue->size();
             NpuChannelStats channel = it->second.stats;
             const float elapsed_sec = std::max(0.001f, std::chrono::duration<float>(
                 Clock::now() - stats_window_started_at_).count());
@@ -233,22 +292,25 @@ bool NpuInferenceScheduler::select_job_locked(PendingJob* job, Clock::time_point
     const Clock::time_point now = Clock::now();
     drop_stale_locked(now);
     *wake_at = Clock::time_point::max();
-    if (channel_order_.empty()) return false;
+    if (channel_order_.empty() || free_slots_.empty()) return false;
 
     const size_t count = channel_order_.size();
     next_round_robin_index_ %= count;
-    for (size_t offset = 0; offset < count; ++offset) {
+    for (size_t offset = 0; offset < count; ++offset) { //遍历所有通道
         const size_t index = (next_round_robin_index_ + offset) % count;
         const auto it = channels_.find(channel_order_[index]);
         if (it == channels_.end()) continue;
         ChannelState& state = it->second;
-        if (!state.registered || !state.latest_frame || state.running) continue;
+        if (!state.registered || !state.latest_frame || state.running ||
+            state.post_queue->size() >= static_cast<size_t>(config_.postprocess_queue_capacity)) continue;
 
         if (now < state.next_eligible_at) {
             *wake_at = std::min(*wake_at, state.next_eligible_at);
             continue;
         }
 
+        job->slot = free_slots_.back();
+        free_slots_.pop_back();
         job->channel = state.config;
         job->frame = std::move(*state.latest_frame);
         job->completion = state.completion;
@@ -270,7 +332,24 @@ void NpuInferenceScheduler::reset_stats_if_due_locked(Clock::time_point now) {
         now - stats_window_started_at_ < std::chrono::seconds(config_.stats_interval_sec)) {
         return;
     }
-    // 阶段耗时统一由 ChannelInference 输出，调度器只维护统计窗口。
+    const float seconds = std::chrono::duration<float>(now - stats_window_started_at_).count();
+    std::ostringstream npu, post;
+    npu << "[NPU] frames=" << npu_jobs_ << " fps=" << std::fixed << std::setprecision(2)
+        << npu_jobs_ / seconds << " avg total_ms=" << (npu_jobs_ ? busy_ms_ / npu_jobs_ : 0)
+        << " dropped=" << stats_.mailbox_replaced + stats_.stale_dropped;
+    post << "[Post] frames=" << post_completed_ << " fps=" << std::fixed << std::setprecision(2)
+         << post_completed_ / seconds << " avg";
+    post_total_time_.write(post, "total");
+    post_queue_time_.write(post, "queue");
+    post_process_time_.write(post, "process");
+    post_callback_time_.write(post, "callback");
+    post_lock_time_.write(post, "lock");
+    post_pick_time_.write(post, "pick");
+    latency::write_line(npu.str());
+    latency::write_line(post.str());
+    npu_jobs_ = post_completed_ = 0;
+    post_total_time_ = post_queue_time_ = post_process_time_ = post_callback_time_ = {};
+    post_lock_time_ = post_pick_time_ = {};
     stats_ = {};
     stats_.channels.clear();
     for (auto& [_, state] : channels_) {
@@ -292,95 +371,158 @@ void NpuInferenceScheduler::reset_stats_if_due_locked(Clock::time_point now) {
     stats_window_started_at_ = now;
 }
 
+// 调用方持调度锁；非阻塞排空该通道，归还每个任务独占的输出缓冲。
+// 不 close 队列，stop 后可以重新 start。
+void NpuInferenceScheduler::discard_post_jobs_locked(ChannelState& state) {
+    PostJob job;
+    while (state.post_queue->pop(job, 0)) free_slots_.push_back(job.slot);
+}
+
 void NpuInferenceScheduler::run(size_t worker_index) {
     for (;;) {
-        PendingJob job;//记录了frame，回调，channel和提交时间
-        Executor executor;
+        PendingJob job;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             for (;;) {
-                if (stop_requested_) {
-                    return;
-                }
+                if (stop_requested_) return;
                 reset_stats_if_due_locked(Clock::now());
                 Clock::time_point wake_at;
-                if (select_job_locked(&job, &wake_at)) {
-                    executor = executors_[worker_index];
-                    break;
-                }
-                const Clock::time_point stats_due = stats_window_started_at_ +
-                    std::chrono::seconds(config_.stats_interval_sec);
-                wake_at = std::min(wake_at, stats_due);
-                if (wake_at == Clock::time_point::max()) {
-                    wakeup_.wait(lock);
-                } else {
-                    wakeup_.wait_until(lock, wake_at);
-                }
+                if (select_job_locked(&job, &wake_at)) break;  //遍历所有通道，找到适合执行推理的任务
+                const auto stats_due = stats_window_started_at_ + std::chrono::seconds(config_.stats_interval_sec);
+                wakeup_.wait_until(lock, std::min(wake_at, stats_due));
             }
         }
 
-        const Clock::time_point executor_started_at = Clock::now();
+        const auto started = Clock::now();
         NpuInferenceResult result;
         try {
-            result = executor(job.channel, job.frame);
+            result = executors_[worker_index](job.channel, job.frame, *output_buffers_[job.slot]);//本次任务的通道，本次任务通道对应的帧，本次使用的输出缓冲
         } catch (const std::exception& error) {
             result.success = false;
-            std::cerr << "[NpuScheduler] executor failed: " << error.what() << "\n";
+            std::cerr << "[NpuScheduler] executor failed: " << error.what() << '\n';
         }
-        const Clock::time_point executor_finished_at = Clock::now();
+        const auto finished = Clock::now();
         result.channel_id = job.channel.channel_id;
         result.frame_id = job.frame.frame_id;
         result.frame_width = job.frame.width;
         result.frame_height = job.frame.height;
         result.pts_ms = job.frame.pts_ms;
         result.timestamp_ms = job.frame.timestamp_ms;
+        job.frame = {}; // 后处理只需输出张量和尺寸，立即释放原图/DMA 引用。
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ChannelState& state = channels_.at(job.channel.channel_id);
+            const float queue_ms = std::chrono::duration<float, std::milli>(
+                job.dispatched_at - job.submitted_at).count();
+            append_sample(&state.queue_wait_samples, queue_ms);
+            append_sample(&queue_wait_samples_, queue_ms);
+            append_sample(&state.npu_samples, result.npu_ms);
+            append_sample(&npu_samples_, result.npu_ms);
+            busy_ms_ += std::chrono::duration<float, std::milli>(finished - started).count();
+            ++npu_jobs_;
+            if (stop_requested_ || !state.registered) {
+                free_slots_.push_back(job.slot);
+            } else if (!state.post_queue->push(
+                           {std::move(result), std::move(job.completion), job.slot, job.submitted_at, Clock::now()}, 0)) {
+                // 同通道仅有一个推理任务，派发时队列未满，正常情况下入队不会失败。
+                free_slots_.push_back(job.slot);
+                ++state.stats.failed;
+                ++stats_.failed;
+                std::cerr << "[NpuScheduler] post queue push failed: " << job.channel.channel_id << '\n';
+            }
+            state.running = false;
+        }
+        wakeup_.notify_all();
+    }
+}
+
+void NpuInferenceScheduler::run_postprocess(size_t worker_index) {
+    for (;;) {
+        PostJob job;
+        Clock::time_point dequeued_at;
+        const auto lock_started = Clock::now();
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            // 只测显式加锁；condition_variable::wait 的休眠及重获锁不计入此项。
+            post_lock_time_.add(lock_started);
+            for (;;) {
+                if (stop_requested_) return;
+                const auto pick_started = Clock::now();
+                // 每路只取队首；正在后处理/回调的通道留给下一轮，其他通道仍可推进。
+                const size_t count = channel_order_.size();
+                bool found = false;
+                for (size_t offset = 0; offset < count; ++offset) {
+                    const size_t index = (next_post_channel_index_ + offset) % count;
+                    auto& state = channels_.at(channel_order_[index]);
+                    if (!state.registered || state.post_running || !state.post_queue->pop(job, 0)) continue;
+                    dequeued_at = Clock::now();
+                    state.post_running = true;
+                    ++post_active_;
+                    next_post_channel_index_ = (index + 1) % count;
+                    found = true;
+                    break;
+                }
+                // 包含空队列 pop(job, 0) 的耗时；在 wait 之前记账，排除无任务休眠。
+                post_pick_time_.add(pick_started);
+                if (found) break;
+                wakeup_.wait(lock);
+            }
+        }
+        wakeup_.notify_all(); // 该通道的队列腾出空间，允许 NPU 调度下一帧。
+        const auto started = Clock::now();
+        if (job.result.success) {
+            try {
+                postprocessors_[worker_index](*output_buffers_[job.slot], job.result);
+            } catch (const std::exception& error) {
+                job.result.success = false;
+                std::cerr << "[Postprocess] failed: " << error.what() << '\n';
+            }
+        }
+        const auto processed_at = Clock::now();
+        job.result.output_postprocess_ms = std::chrono::duration<float, std::milli>(processed_at - started).count();
 
         Completion completion;
+        const auto callback_lock_started = Clock::now();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const auto it = channels_.find(job.channel.channel_id);
-            if (it != channels_.end()) {
-                ChannelState& state = it->second;
-                if (result.success) {
-                    ++state.stats.completed;
-                    ++stats_.completed;
-                } else {
-                    ++state.stats.failed;
-                    ++stats_.failed;
-                }
-                const float queue_wait_ms = std::chrono::duration<float, std::milli>(
-                    job.dispatched_at - job.submitted_at).count();
-                const float e2e_ms = std::chrono::duration<float, std::milli>(
-                    executor_finished_at - job.submitted_at).count();
-                append_sample(&state.npu_samples, result.npu_ms);
-                append_sample(&state.queue_wait_samples, queue_wait_ms);
-                append_sample(&state.e2e_samples, e2e_ms);
-                append_sample(&npu_samples_, result.npu_ms);
-                append_sample(&queue_wait_samples_, queue_wait_ms);
-                append_sample(&e2e_samples_, e2e_ms);
-                busy_ms_ += std::chrono::duration<float, std::milli>(
-                    executor_finished_at - executor_started_at).count();
-                if (!stop_requested_ && state.registered && job.completion) {
-                    ++state.callbacks_in_flight;
-                    completion = job.completion;
-                }
-            }
-            wakeup_.notify_all();
+            post_lock_time_.add(callback_lock_started);
+            const auto& state = channels_.at(job.result.channel_id);
+            if (!stop_requested_ && state.registered) completion = job.completion;
         }
+        // 包含跟踪/结果发布及 MQTT 入队，同通道回调不会并发，且不占用 NPU worker。
+        const auto callback_started = Clock::now();
         if (completion) {
             try {
-                completion(result);
+                completion(job.result);
             } catch (const std::exception& error) {
-                std::cerr << "[NpuScheduler] callback failed: " << error.what() << "\n";
+                job.result.success = false;
+                std::cerr << "[Postprocess] callback failed: " << error.what() << '\n';
             }
         }
+        const auto finished = Clock::now();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const auto it = channels_.find(job.channel.channel_id);
-            if (it != channels_.end()) {
-                it->second.running = false;
-                if (completion) --it->second.callbacks_in_flight;
+            post_lock_time_.add(finished);
+            auto& state = channels_.at(job.result.channel_id);
+            if (job.result.success) {
+                ++state.stats.completed;
+                ++stats_.completed;
+            } else {
+                ++state.stats.failed;
+                ++stats_.failed;
             }
+            const float elapsed = std::chrono::duration<float, std::milli>(finished - job.submitted_at).count();
+            append_sample(&state.e2e_samples, elapsed);
+            append_sample(&e2e_samples_, elapsed);
+            // total 保持原口径：开始处理到回调结束，不包含排队及取任务阶段。
+            post_total_time_.add(started, finished);
+            post_queue_time_.add(job.queued_at, dequeued_at);
+            post_process_time_.add(started, processed_at);
+            post_callback_time_.add(callback_started, finished);
+            ++post_completed_;
+            state.post_running = false;
+            --post_active_;
+            free_slots_.push_back(job.slot);
         }
         wakeup_.notify_all();
     }

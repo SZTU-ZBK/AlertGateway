@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+extern "C" MPP_RET mpp_buffer_put_with_caller(MppBuffer, const char*) { std::abort(); }
+
 namespace {
 
 using Clock = std::chrono::steady_clock;

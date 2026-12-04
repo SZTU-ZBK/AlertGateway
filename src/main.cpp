@@ -173,6 +173,8 @@ NpuSchedulerConfig parse_npu_scheduler_config(const json& root_config) {
     config.core_mask = scheduler.value("core_mask", std::string("0_1_2"));
     config.max_frame_age_ms = scheduler.value("max_frame_age_ms", 250);
     config.stats_interval_sec = scheduler.value("stats_interval_sec", 10);
+    config.postprocess_workers = scheduler.value("postprocess_workers", 2);
+    config.postprocess_queue_capacity = scheduler.value("postprocess_queue_capacity", 1);
     return config;
 }
 
@@ -192,6 +194,10 @@ void validate_npu_scheduler_config(const NpuSchedulerConfig& scheduler,
     if (scheduler.max_frame_age_ms < 0 ||
         scheduler.stats_interval_sec <= 0) {
         throw std::runtime_error("Config error: invalid npu_scheduler frame age or stats interval");
+    }
+
+    if (scheduler.postprocess_workers <= 0 || scheduler.postprocess_queue_capacity <= 0) {
+        throw std::runtime_error("Config error: postprocess workers and queue capacity must be positive");
     }
 
     std::string model_path;
@@ -275,21 +281,32 @@ int main(int argc, char* argv[]) {
         if (scheduler_config.enabled) {
             std::vector<int> masks{7};
             if (scheduler_config.mode == "global_pool") masks = {1, 2, 4};
-            std::vector<NpuInferenceScheduler::Executor> callbacks;
+            std::vector<NpuInferenceScheduler::InferExecutor> callbacks;
             for (int mask : masks) {
                 auto executor = std::make_shared<RknnNpuExecutor>(executor_model_config(channels.front()), mask);
                 std::string error;
                 if (!executor->start(&error)) throw std::runtime_error("NPU executor startup failed: " + error);
                 npu_executors.push_back(executor);
-                callbacks.push_back([executor](const NpuChannelConfig& channel, const Frame& frame) {
-                    return executor->execute(channel, frame);
+                callbacks.push_back([executor](const NpuChannelConfig& channel, const Frame& frame, NpuOutputBuffer& output) {
+                    return executor->infer(channel, frame, output);
                 });
             }
             npu_scheduler = std::make_shared<NpuInferenceScheduler>(scheduler_config);
-            npu_scheduler->set_executors(std::move(callbacks));
+            std::vector<NpuInferenceScheduler::Postprocessor> postprocessors;
+            for (int i = 0; i < scheduler_config.postprocess_workers; ++i)
+                postprocessors.push_back(npu_executors.front()->make_postprocessor());
+            std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
+            const size_t buffer_count = channels.size() * scheduler_config.postprocess_queue_capacity +
+                                        scheduler_config.postprocess_workers;
+            for (size_t i = 0; i < buffer_count; ++i)
+                buffers.push_back(npu_executors.front()->make_output_buffer());
+            npu_scheduler->set_pipeline(std::move(callbacks), std::move(postprocessors), std::move(buffers));
             npu_scheduler->start();
             std::cout << "[NpuScheduler] mode=" << scheduler_config.mode
                       << " workers=" << masks.size()
+                      << " post_workers=" << scheduler_config.postprocess_workers
+                      << " post_capacity_per_channel=" << scheduler_config.postprocess_queue_capacity
+                      << " output_buffers=" << buffer_count
                       << " cores=" << (scheduler_config.mode == "global_pool" ? "[0],[1],[2]" : "[0,1,2]")
                       << "\n";
         }

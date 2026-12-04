@@ -8,7 +8,7 @@
 
 struct ModelConfig;
 
-// 每个执行器独占模型上下文、输入 DMA 内存和后处理器，由一个调度工作线程使用。
+// 每个执行器独占 RKNN 上下文和输入 DMA；后处理只访问独立的应用输出缓冲。
 class RknnNpuExecutor {
 public:
     explicit RknnNpuExecutor(const ModelConfig& config, int core_mask = 7);
@@ -20,7 +20,9 @@ public:
     bool start(std::string* error = nullptr);
     void stop();
     bool ready() const;
-    NpuInferenceResult execute(const NpuChannelConfig& channel, const Frame& frame);
+    NpuInferenceResult infer(const NpuChannelConfig& channel, const Frame& frame, NpuOutputBuffer& output);
+    std::unique_ptr<NpuOutputBuffer> make_output_buffer() const;
+    NpuInferenceScheduler::Postprocessor make_postprocessor() const;
 
 private:
     struct Impl;

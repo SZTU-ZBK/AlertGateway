@@ -22,7 +22,7 @@ int main() {
     std::vector<NpuInferenceScheduler::Executor> executors;
     for (int worker=0;worker<3;++worker) executors.push_back([&,worker](const NpuChannelConfig& ch,const Frame&) {
         int id=std::stoi(ch.channel_id)-1;
-        assert(active[id].fetch_add(1)==0); ++executing[id];
+        assert(executing[id].fetch_add(1)==0);
         int n=++concurrent,old=peak;
         while(n>old && !peak.compare_exchange_weak(old,n)) {}
         std::this_thread::sleep_for(std::chrono::milliseconds(3+worker*3));
@@ -30,13 +30,15 @@ int main() {
         return NpuInferenceResult{};
     });
     scheduler.set_executors(executors);
-    fail_after=2;
-    bool failed=false;
-    try {scheduler.start();} catch (const std::system_error&) {failed=true;}
-    assert(failed && !scheduler.is_running());
-    scheduler.stop();
+    for (int fail_at : {2, 4}) { // 后处理线程、NPU 线程分别发生部分启动失败。
+        fail_after=fail_at;
+        bool failed=false;
+        try {scheduler.start();} catch (const std::system_error&) {failed=true;}
+        assert(failed && !scheduler.is_running());
+        scheduler.stop();
+    }
     for(int id=0;id<4;++id) scheduler.register_channel({std::to_string(id+1),1000,1},[&,id](const NpuInferenceResult& result) {
-        assert(active[id]==1 && result.frame_id>previous[id]);previous[id]=result.frame_id;
+        assert(active[id].fetch_add(1)==0 && result.frame_id>previous[id]);previous[id]=result.frame_id;
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
         ++completed[id];assert(active[id].fetch_sub(1)==1);
     });

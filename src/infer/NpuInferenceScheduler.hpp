@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/Frame.hpp"
+#include "common/LatencyStats.hpp"
 
 // 进程级 NPU 调度配置：串行执行器或三个单核执行器共享公平选帧。
 struct NpuSchedulerConfig {
@@ -21,6 +22,8 @@ struct NpuSchedulerConfig {
     int max_frame_age_ms = 250;
     int stats_interval_sec = 10;
     std::vector<int> core_ids{0, 1, 2};
+    int postprocess_workers = 2;
+    int postprocess_queue_capacity = 1; // 每通道等待后处理的队列容量。
 };
 
 struct NpuChannelConfig {
@@ -43,6 +46,11 @@ struct NpuInferenceResult {
     float input_sync_ms = 0.0f;
     float npu_ms = 0.0f;
     float output_postprocess_ms = 0.0f;
+};
+
+// 调度器只管理所有权和槽位；具体张量布局由 RKNN 后端实现，主机测试可使用模拟缓冲。
+struct NpuOutputBuffer {
+    virtual ~NpuOutputBuffer() = default;
 };
 
 struct NpuChannelStats {
@@ -74,14 +82,19 @@ struct NpuSchedulerStats {
     float queue_wait_p95_ms = 0.0f;
     float e2e_p95_ms = 0.0f;
     float busy_ratio = 0.0f;
+    size_t post_queued = 0;
+    size_t post_active = 0;
+    size_t buffers_in_use = 0;
     std::vector<NpuChannelStats> channels;
 };
 
 class NpuInferenceScheduler {
 public:
     using Completion = std::function<void(const NpuInferenceResult&)>;
-    // 生产环境绑定独占的 RKNN 执行器，测试可注入模拟执行器。
+    // 同步模拟执行器入口；生产环境通过 set_pipeline 绑定两个独立阶段。
     using Executor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&)>;
+    using InferExecutor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&, NpuOutputBuffer&)>;
+    using Postprocessor = std::function<void(NpuOutputBuffer&, NpuInferenceResult&)>;
 
     explicit NpuInferenceScheduler(NpuSchedulerConfig config);
     ~NpuInferenceScheduler();
@@ -92,6 +105,8 @@ public:
     const NpuSchedulerConfig& config() const { return config_; }
     void set_executor(Executor executor);
     void set_executors(std::vector<Executor> executors);
+    void set_pipeline(std::vector<InferExecutor> executors, std::vector<Postprocessor> postprocessors,
+                      std::vector<std::unique_ptr<NpuOutputBuffer>> buffers);
     void register_channel(NpuChannelConfig channel, Completion completion = {});
     void unregister_channel(const std::string& channel_id);
     bool submit(const std::string& channel_id, Frame frame);
@@ -103,8 +118,11 @@ public:
 private:
     struct ChannelState;
     struct PendingJob;
+    struct PostJob;
 
     void run(size_t worker_index);
+    void run_postprocess(size_t worker_index);
+    void discard_post_jobs_locked(ChannelState& state);
     bool select_job_locked(PendingJob* job,
                            std::chrono::steady_clock::time_point* wake_at);
     void drop_stale_locked(std::chrono::steady_clock::time_point now);
@@ -114,10 +132,16 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable wakeup_;
     std::vector<std::thread> workers_;
-    std::vector<Executor> executors_;
+    std::vector<std::thread> post_workers_;
+    std::vector<InferExecutor> executors_;
+    std::vector<Postprocessor> postprocessors_;
+    std::vector<std::unique_ptr<NpuOutputBuffer>> output_buffers_;
+    std::vector<size_t> free_slots_;
+    size_t post_active_ = 0;
     std::map<std::string, ChannelState> channels_;
     std::vector<std::string> channel_order_;
     size_t next_round_robin_index_ = 0;
+    size_t next_post_channel_index_ = 0;
     bool accepting_ = false;
     bool stop_requested_ = false;
     bool worker_running_ = false;
@@ -127,6 +151,10 @@ private:
     std::vector<float> queue_wait_samples_;
     std::vector<float> e2e_samples_;
     float busy_ms_ = 0.0f;
+    uint64_t npu_jobs_ = 0, post_completed_ = 0;
+    // 均在 mutex_ 下更新。total/queue/process/callback 按完成任务统计；lock/pick 按操作统计。
+    latency::Stats post_total_time_, post_queue_time_, post_process_time_, post_callback_time_;
+    latency::Stats post_lock_time_, post_pick_time_;
 };
 
 using NpuInferenceSchedulerPtr = std::shared_ptr<NpuInferenceScheduler>;

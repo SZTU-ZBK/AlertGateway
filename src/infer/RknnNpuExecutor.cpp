@@ -18,6 +18,13 @@
 
 namespace {
 
+// 各槽位独占应用内存，跨 context 复用，但同一时刻只属于一个任务。
+struct RknnOutputBuffer final : NpuOutputBuffer {
+    std::vector<std::vector<float>> floats;
+    std::vector<std::vector<int8_t>> quantized;
+    std::vector<rknn_output> outputs;
+};
+
 struct LetterboxGeometry {
     int width;
     int height;
@@ -136,8 +143,6 @@ struct RknnNpuExecutor::Impl {
     int model_width = 0;
     int model_height = 0;
     std::vector<rknn_tensor_attr> output_attributes;
-    std::unique_ptr<YoloPostprocess> decoded_postprocess;
-    std::unique_ptr<RockchipYoloPostprocess> dfl_postprocess;
     std::vector<uint8_t> cpu_rgb;
     bool started = false;
 };
@@ -157,11 +162,7 @@ bool RknnNpuExecutor::start(std::string* error) {
         stop();
         return false;
     };
-    if (impl_->output_layout == "decoded") {
-        impl_->decoded_postprocess = std::make_unique<YoloPostprocess>(impl_->yolo);
-    } else if (impl_->output_layout == "rockchip_dfl") {
-        impl_->dfl_postprocess = std::make_unique<RockchipYoloPostprocess>(impl_->yolo);
-    } else {
+    if (impl_->output_layout != "decoded" && impl_->output_layout != "rockchip_dfl") {
         return fail("unsupported model.output_layout: " + impl_->output_layout);
     }
 
@@ -206,7 +207,7 @@ bool RknnNpuExecutor::start(std::string* error) {
     }
     if (impl_->output_layout == "rockchip_dfl") {
         std::string validation_error;
-        if (!impl_->dfl_postprocess->validate(impl_->output_attributes, impl_->model_width, impl_->model_height, &validation_error)) {
+        if (!RockchipYoloPostprocess(impl_->yolo).validate(impl_->output_attributes, impl_->model_width, impl_->model_height, &validation_error)) {
             return fail("rockchip_dfl output contract mismatch: " + validation_error);
         }
     }
@@ -241,7 +242,52 @@ bool RknnNpuExecutor::ready() const {
     return impl_ && impl_->started;
 }
 
-NpuInferenceResult RknnNpuExecutor::execute(const NpuChannelConfig& channel, const Frame& frame) {
+std::unique_ptr<NpuOutputBuffer> RknnNpuExecutor::make_output_buffer() const {
+    auto buffer = std::make_unique<RknnOutputBuffer>();
+    const bool decoded = impl_->output_layout == "decoded";
+    buffer->outputs.resize(impl_->output_count);
+    buffer->floats.resize(impl_->output_count);
+    buffer->quantized.resize(impl_->output_count);
+    for (int i = 0; i < impl_->output_count; ++i) {
+        const auto& attr = impl_->output_attributes[i];
+        auto& output = buffer->outputs[i];
+        output.index = i;
+        output.want_float = decoded;
+        output.is_prealloc = 1;
+        if (decoded) {
+            buffer->floats[i].resize(attr.n_elems);
+            output.buf = buffer->floats[i].data();
+            output.size = attr.n_elems * sizeof(float);
+        } else {
+            buffer->quantized[i].resize(attr.size);
+            output.buf = buffer->quantized[i].data();
+            output.size = attr.size;
+        }
+    }
+    return buffer;
+}
+
+NpuInferenceScheduler::Postprocessor RknnNpuExecutor::make_postprocessor() const {
+    // 只捕获模型元数据和独立 CPU 后处理器，不引用 RKNN context 或执行器自身。
+    if (impl_->output_layout == "decoded") {
+        auto processor = std::make_shared<YoloPostprocess>(impl_->yolo);
+        return [processor, box = impl_->box_output_index, cls = impl_->class_output_index]
+               (NpuOutputBuffer& storage, NpuInferenceResult& result) {
+            const auto& outputs = static_cast<RknnOutputBuffer&>(storage).outputs;
+            result.detections = processor->process(static_cast<const float*>(outputs[box].buf),
+                static_cast<const float*>(outputs[cls].buf), 8400, result.frame_width, result.frame_height);
+        };
+    }
+    auto processor = std::make_shared<RockchipYoloPostprocess>(impl_->yolo);
+    return [processor, attrs = impl_->output_attributes, width = impl_->model_width, height = impl_->model_height]
+           (NpuOutputBuffer& storage, NpuInferenceResult& result) {
+        result.detections = processor->process(static_cast<RknnOutputBuffer&>(storage).outputs,
+            attrs, width, height, result.frame_width, result.frame_height);
+    };
+}
+
+NpuInferenceResult RknnNpuExecutor::infer(const NpuChannelConfig& channel, const Frame& frame,
+                                       NpuOutputBuffer& storage) {
     NpuInferenceResult result;
     result.channel_id = channel.channel_id;
     result.frame_id = frame.frame_id;
@@ -265,32 +311,17 @@ NpuInferenceResult RknnNpuExecutor::execute(const NpuChannelConfig& channel, con
     const auto synced_at = std::chrono::steady_clock::now();
     if (sync_ret != RKNN_SUCC) return result;
     const int run_ret = rknn_run(impl_->context, nullptr);
-    const auto ran_at = std::chrono::steady_clock::now();
     if (run_ret != RKNN_SUCC) return result;
 
-    std::vector<rknn_output> outputs(static_cast<size_t>(impl_->output_count));
-    for (int index = 0; index < impl_->output_count; ++index) {
-        outputs[index].index = index;
-        outputs[index].want_float = impl_->output_layout == "decoded";
-        outputs[index].is_prealloc = 0;
-    }
+    auto& outputs = static_cast<RknnOutputBuffer&>(storage).outputs;
     if (rknn_outputs_get(impl_->context, impl_->output_count, outputs.data(), nullptr) != RKNN_SUCC) return result;
-    if (impl_->output_layout == "decoded") {
-        result.detections = impl_->decoded_postprocess->process(
-            static_cast<const float*>(outputs[impl_->box_output_index].buf),
-            static_cast<const float*>(outputs[impl_->class_output_index].buf), 8400,
-            frame.width, frame.height);
-    } else {
-        result.detections = impl_->dfl_postprocess->process(outputs, impl_->output_attributes,
-            impl_->model_width, impl_->model_height, frame.width, frame.height);
-    }
+    // is_prealloc=1：release 结束 SDK 输出使用；应用缓冲由输出池持有到后处理结束。
     const int release_ret = rknn_outputs_release(impl_->context, impl_->output_count, outputs.data());
     if (release_ret != RKNN_SUCC) return result;
     const auto completed_at = std::chrono::steady_clock::now();
     result.preprocess_ms = elapsed_ms(started_at, preprocessed_at);
     result.input_sync_ms = elapsed_ms(preprocessed_at, synced_at);
-    result.npu_ms = elapsed_ms(synced_at, ran_at);
-    result.output_postprocess_ms = elapsed_ms(ran_at, completed_at);
+    result.npu_ms = elapsed_ms(synced_at, completed_at); // 包含 outputs_get 等待完成的时间。
     result.success = true;
     return result;
 }
