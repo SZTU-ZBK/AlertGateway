@@ -187,7 +187,7 @@ StreamThread::parse_annexb(const uint8_t* buf, size_t len) const {
 bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
     written = false;
     const auto pack_started = latency::Clock::now();
-    auto nalus = parse_annexb(ep.data.data(), ep.data.size());
+    auto nalus = parse_annexb(ep.data.data(), ep.data.size());//按照起始码划分NALU
 
     // 只有关键帧才会带SPS/PPS（MPP编码器的行为），还没设置过extradata时才需要找一次
     if (!extradata_set_ && ep.is_keyframe) {
@@ -223,7 +223,7 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
 
     // Use the MPP/source timestamp. A fixed pkt_idx_ would claim 30 FPS even
     // when PullStreamThread can only produce 12--17 FPS under load.
-    AVPacket* pkt = av_packet_alloc();
+    AVPacket* pkt = av_packet_alloc();//申请一个包的句柄
     if (!pkt) {
         std::cerr << "StreamThread: av_packet_alloc failed\n";
         return false;
@@ -231,7 +231,7 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
     pkt->data  = avcc.data();
     pkt->size  = static_cast<int>(avcc.size());
     if (stream_pts_origin_ms_ < 0) stream_pts_origin_ms_ = ep.pts;
-    int64_t relative_pts_ms = std::max<int64_t>(0, ep.pts - stream_pts_origin_ms_);
+    int64_t relative_pts_ms = std::max<int64_t>(0, ep.pts - stream_pts_origin_ms_); //从0开始计数，用于统一时间轴
     if (last_stream_pts_ms_ >= 0 && relative_pts_ms <= last_stream_pts_ms_) {
         relative_pts_ms = last_stream_pts_ms_ + std::max<int64_t>(1, 1000 / cfg_.fps);
     }
@@ -247,7 +247,7 @@ bool StreamThread::write_packet(const EncodedPacket& ep, bool& written) {
     if (ret < 0) return false;
     // av_write_frame 也可能触发 I/O；flush 推出剩余 AVIO 缓冲，不代表对端收到。
     const auto flush_started = latency::Clock::now();
-    avio_flush(fmt_ctx_->pb);
+    avio_flush(fmt_ctx_->pb);    //`flush` 用于推动剩余缓冲数据写出
     write_timings_.flush.add(flush_started);
     written = fmt_ctx_->pb->error >= 0;
     return written;
@@ -302,7 +302,7 @@ void StreamThread::run() {
             continue;
         }
 
-        if (cfg_.sink == StreamSinkType::MetricsOnly) {
+        if (cfg_.sink == StreamSinkType::MetricsOnly) {  // MetricsOnly 模式只消费，不写网络或文件。
             last_ok = clk::now();
         } else {
             const auto packet_started = clk::now();

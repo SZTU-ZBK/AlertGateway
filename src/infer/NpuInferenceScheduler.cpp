@@ -294,7 +294,7 @@ void NpuInferenceScheduler::reset_stats_if_due_locked(Clock::time_point now) {
 
 void NpuInferenceScheduler::run(size_t worker_index) {
     for (;;) {
-        PendingJob job;
+        PendingJob job;//记录了frame，回调，channel和提交时间
         Executor executor;
         {
             std::unique_lock<std::mutex> lock(mutex_);

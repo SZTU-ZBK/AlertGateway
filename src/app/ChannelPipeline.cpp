@@ -256,7 +256,7 @@ void ChannelPipeline::build() {
 
     enc_queue_ = std::make_unique<BlockingQueue<Frame>>(1);
     stream_queue_ = std::make_unique<BlockingQueue<EncodedPacket>>(2);
-    frame_pool_ = std::make_shared<FrameBufferPool>(4);
+    frame_pool_ = std::make_shared<FrameBufferPool>(4); //视频数据采集时使用的用户态内存池
     shared_dets_ = std::make_unique<SharedDetections>(tracker_config_from(model_cfg));
     inference_ = std::make_unique<ChannelInference>(model_cfg, detection_cfg,
                                                    mqtt_queue_, mqtt_topic, *shared_dets_,

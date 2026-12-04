@@ -126,7 +126,7 @@ struct Frame {
 // MPP 硬编后的 H.264 码流包，在 EncodeThread → StreamThread 之间流转。
 // pts/dts 按帧号递增，StreamThread 据此写入 RTMP flv tag 的时间戳字段。
 struct EncodedPacket {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> data;      //编码后的码流包
     bool    is_keyframe = false;  // IDR 帧标志，StreamThread 需先发 SPS/PPS extradata
     int64_t pts         = 0;     // 显示时间戳（ms）
     int64_t dts         = 0;     // 解码时间戳（ms），H.264 baseline 下与 pts 相同
