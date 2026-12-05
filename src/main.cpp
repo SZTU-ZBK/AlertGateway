@@ -175,6 +175,7 @@ NpuSchedulerConfig parse_npu_scheduler_config(const json& root_config) {
     config.stats_interval_sec = scheduler.value("stats_interval_sec", 10);
     config.postprocess_workers = scheduler.value("postprocess_workers", 2);
     config.postprocess_queue_capacity = scheduler.value("postprocess_queue_capacity", 1);
+    config.inference_queue_capacity = scheduler.value("inference_queue_capacity", 3);
     return config;
 }
 
@@ -198,6 +199,9 @@ void validate_npu_scheduler_config(const NpuSchedulerConfig& scheduler,
 
     if (scheduler.postprocess_workers <= 0 || scheduler.postprocess_queue_capacity <= 0) {
         throw std::runtime_error("Config error: postprocess workers and queue capacity must be positive");
+    }
+    if (scheduler.inference_queue_capacity <= 0) {
+        throw std::runtime_error("Config error: inference_queue_capacity must be positive");
     }
 
     std::string model_path;
@@ -304,6 +308,7 @@ int main(int argc, char* argv[]) {
             npu_scheduler->start();
             std::cout << "[NpuScheduler] mode=" << scheduler_config.mode
                       << " workers=" << masks.size()
+                      << " infer_capacity_per_channel=" << scheduler_config.inference_queue_capacity
                       << " post_workers=" << scheduler_config.postprocess_workers
                       << " post_capacity_per_channel=" << scheduler_config.postprocess_queue_capacity
                       << " output_buffers=" << buffer_count

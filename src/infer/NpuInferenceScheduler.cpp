@@ -3,9 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <iomanip>
 #include <iostream>
-#include <optional>
 #include <pthread.h>
 #include <sstream>
 #include <stdexcept>
@@ -22,10 +22,14 @@ struct NpuInferenceScheduler::PostJob {
 };
 
 struct NpuInferenceScheduler::ChannelState {
+    struct QueuedFrame {
+        Frame frame;
+        std::chrono::steady_clock::time_point submitted_at;
+    };
     NpuChannelConfig config;
     Completion completion;
-    std::optional<Frame> latest_frame;
-    std::chrono::steady_clock::time_point latest_submitted_at{};
+    // 所有访问均持调度锁，不需要额外的队列锁或条件变量。
+    std::deque<QueuedFrame> pending_frames;
     std::chrono::steady_clock::time_point next_eligible_at{};
     bool running = false; // 仅表示该通道正在执行 NPU 推理。
     std::unique_ptr<BlockingQueue<PostJob>> post_queue;
@@ -85,7 +89,7 @@ float percentile95(std::vector<float> values) {
 NpuInferenceScheduler::NpuInferenceScheduler(NpuSchedulerConfig config)
     : config_(std::move(config)) {
     if (config_.postprocess_workers <= 0 || config_.postprocess_queue_capacity <= 0 ||
-        config_.stats_interval_sec <= 0)
+        config_.inference_queue_capacity <= 0 || config_.stats_interval_sec <= 0)
         throw std::invalid_argument("Invalid NPU/postprocess worker configuration");
 }
 
@@ -156,7 +160,7 @@ void NpuInferenceScheduler::unregister_channel(const std::string& channel_id) {
     const auto it = channels_.find(channel_id);
     if (it == channels_.end()) return;
     it->second.registered = false;
-    it->second.latest_frame.reset();
+    it->second.pending_frames.clear();
     it->second.completion = {};
     discard_post_jobs_locked(it->second);
     wakeup_.notify_all();
@@ -185,7 +189,8 @@ bool NpuInferenceScheduler::submit(const std::string& channel_id, Frame frame) {
 
     ChannelState& state = it->second;
     ++state.stats.received;
-    if (state.latest_frame) {
+    if (state.pending_frames.size() >= static_cast<size_t>(config_.inference_queue_capacity)) {
+        state.pending_frames.pop_front();
         ++state.stats.mailbox_replaced;
         ++stats_.mailbox_replaced;
     }
@@ -193,8 +198,7 @@ bool NpuInferenceScheduler::submit(const std::string& channel_id, Frame frame) {
         Clock::now() < state.next_eligible_at) {
         ++state.stats.throttled;
     }
-    state.latest_frame = std::move(frame);
-    state.latest_submitted_at = Clock::now();
+    state.pending_frames.push_back({std::move(frame), Clock::now()});
     wakeup_.notify_all();
     return true;
 }
@@ -235,7 +239,7 @@ void NpuInferenceScheduler::stop() {
         accepting_ = false;
         stop_requested_ = true;
         for (auto& [_, state] : channels_) {
-            state.latest_frame.reset();
+            state.pending_frames.clear();
             discard_post_jobs_locked(state);
         }
     }
@@ -291,9 +295,9 @@ void NpuInferenceScheduler::drop_stale_locked(Clock::time_point now) {
     const int64_t cutoff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         now.time_since_epoch()).count() - config_.max_frame_age_ms;
     for (auto& [_, state] : channels_) {
-        if (state.latest_frame && state.latest_frame->timestamp_ms > 0 &&
-            state.latest_frame->timestamp_ms < cutoff_ms) {
-            state.latest_frame.reset();
+        while (!state.pending_frames.empty() && state.pending_frames.front().frame.timestamp_ms > 0 &&
+               state.pending_frames.front().frame.timestamp_ms < cutoff_ms) {
+            state.pending_frames.pop_front();
             ++state.stats.stale_dropped;
             ++stats_.stale_dropped;
         }
@@ -313,7 +317,7 @@ bool NpuInferenceScheduler::select_job_locked(PendingJob* job, Clock::time_point
         const auto it = channels_.find(channel_order_[index]);
         if (it == channels_.end()) continue;
         ChannelState& state = it->second;
-        if (!state.registered || !state.latest_frame || state.running ||
+        if (!state.registered || state.pending_frames.empty() || state.running ||
             state.post_queue->size() >= static_cast<size_t>(config_.postprocess_queue_capacity)) continue;
 
         if (now < state.next_eligible_at) {
@@ -324,11 +328,11 @@ bool NpuInferenceScheduler::select_job_locked(PendingJob* job, Clock::time_point
         job->slot = free_slots_.back();
         free_slots_.pop_back();
         job->channel = state.config;
-        job->frame = std::move(*state.latest_frame);
+        job->frame = std::move(state.pending_frames.front().frame);
         job->completion = state.completion;
-        job->submitted_at = state.latest_submitted_at;
+        job->submitted_at = state.pending_frames.front().submitted_at;
         job->dispatched_at = now;
-        state.latest_frame.reset();
+        state.pending_frames.pop_front();
         state.running = true;
         state.next_eligible_at = now + std::chrono::milliseconds(1000 / state.config.target_infer_fps);
         ++state.stats.dispatched;

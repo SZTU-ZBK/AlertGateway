@@ -95,7 +95,7 @@ void output_pool_exhaustion() {
     for (uint64_t f = 2; f <= 100; ++f)
         for (int i = 0; i < 6; ++i) assert(scheduler.submit(std::to_string(i), frame(f)));
     auto s = scheduler.stats();
-    assert(s.dispatched == 5 && s.mailbox_replaced >= 588);
+    assert(s.dispatched == 5 && s.mailbox_replaced >= 576);
     gate.release();
     await([&] { for (auto& id : last) if (id != 100) return false; return true; });
     scheduler.stop();
@@ -164,7 +164,8 @@ void per_channel_backpressure(int capacity) {
     check_idle(scheduler);
     std::vector<uint64_t> expected;
     for (int id = 1; id <= capacity + 1; ++id) expected.push_back(id);
-    expected.push_back(100);
+    for (uint64_t id = 101 - cfg.inference_queue_capacity; id <= 100; ++id)
+        expected.push_back(id);
     assert(ordered == expected && slow_active == 0);
 }
 
@@ -219,9 +220,9 @@ void same_channel_overlap_and_order() {
     for (uint64_t f = 3; f <= 100; ++f) scheduler.submit("one", frame(f));
     assert(scheduler.stats().dispatched == 2);
     gate.release();
-    await([&] { std::lock_guard<std::mutex> lock(mutex); return completed.size() == 3; });
+    await([&] { std::lock_guard<std::mutex> lock(mutex); return completed.size() == 5; });
     scheduler.stop();
-    assert((completed == std::vector<uint64_t>{1, 2, 100}));
+    assert((completed == std::vector<uint64_t>{1, 2, 98, 99, 100}));
     check_idle(scheduler);
 }
 
@@ -245,6 +246,7 @@ void cancellation(bool unregister) {
         scheduler.submit("one", frame(id));
         await([&] { return scheduler.stats().post_queued == static_cast<size_t>(id - 1); });
     }
+    for (int id = 5; id <= 7; ++id) scheduler.submit("one", frame(id));
     auto cancelling = std::async(std::launch::async, [&] {
         if (unregister) scheduler.unregister_channel("one"); else scheduler.stop();
     });

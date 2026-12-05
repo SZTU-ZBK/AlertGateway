@@ -24,6 +24,7 @@ struct NpuSchedulerConfig {
     std::vector<int> core_ids{0, 1, 2};
     int postprocess_workers = 2;
     int postprocess_queue_capacity = 1; // 每通道等待后处理的队列容量。
+    int inference_queue_capacity = 3; // 每通道等待推理的帧数，不含正在执行的帧；满时丢最旧帧。
 };
 
 struct NpuChannelConfig {
@@ -56,7 +57,7 @@ struct NpuOutputBuffer {
 struct NpuChannelStats {
     std::string channel_id;
     uint64_t received = 0;
-    uint64_t mailbox_replaced = 0;
+    uint64_t mailbox_replaced = 0; // 保留统计字段名，表示待推理队列满时淘汰的帧数。
     uint64_t stale_dropped = 0;
     uint64_t throttled = 0;
     uint64_t dispatched = 0;
