@@ -33,6 +33,8 @@ struct Options {
     bool query_perf = true;
     bool perf_detail = false;
     bool prealloc_outputs = false;
+    bool native_outputs = false;
+    std::string alternate_input, verify_prefix;
     rknn_core_mask core_mask = RKNN_NPU_CORE_AUTO;
     std::string core_name = "auto";
     bool enable_sram = false;
@@ -46,6 +48,7 @@ struct Summary {
     double mean = 0.0;
     double median = 0.0;
     double p90 = 0.0;
+    double p95 = 0.0;
     double min = 0.0;
     double max = 0.0;
 };
@@ -63,6 +66,9 @@ void usage(const char* argv0) {
         << "  --sram                   Enable RKNN_FLAG_ENABLE_SRAM\n"
         << "  --input-mode MODE        standard or zero-copy (default: standard)\n"
         << "  --output-mode MODE       raw or float (default: raw)\n"
+        << "  --native-outputs         Bind NC1HWC2 C16 INT8 outputs and read them in place (rockchip)\n"
+        << "  --alternate-input FILE   Alternate two RGB inputs on successive iterations\n"
+        << "  --verify-prefix PATH     Dump logical INT8 bytes and detections for each measured frame\n"
         << "  --prealloc-outputs       Reuse caller-owned raw output buffers\n"
         << "  --postprocess MODE       none, current, or rockchip (default: none)\n"
         << "  --conf-threshold FLOAT   Detection threshold (default: 0.25)\n"
@@ -169,6 +175,9 @@ Options parse_args(int argc, char** argv) {
         else if (arg == "--input") opts.input_path = require_value("--input");
         else if (arg == "--sram") opts.enable_sram = true;
         else if (arg == "--dump-detections") opts.dump_detections = true;
+        else if (arg == "--native-outputs") opts.native_outputs = true;
+        else if (arg == "--alternate-input") opts.alternate_input = require_value("--alternate-input");
+        else if (arg == "--verify-prefix") opts.verify_prefix = require_value("--verify-prefix");
         else if (arg == "--prealloc-outputs") opts.prealloc_outputs = true;
         else if (arg == "--no-perf-query") opts.query_perf = false;
         else if (arg == "--perf-detail") opts.perf_detail = true;
@@ -180,6 +189,11 @@ Options parse_args(int argc, char** argv) {
             throw std::runtime_error("unknown option: " + arg);
         }
     }
+    if (opts.native_outputs && (opts.prealloc_outputs || opts.postprocess != "rockchip" ||
+                                opts.postprocess_stages || opts.output_mode != "raw"))
+        throw std::runtime_error("--native-outputs requires raw Rockchip postprocessing without stage profiling");
+    if (!opts.verify_prefix.empty() && opts.postprocess != "rockchip")
+        throw std::runtime_error("--verify-prefix requires Rockchip postprocessing");
     return opts;
 }
 
@@ -206,6 +220,7 @@ Summary summarize(std::vector<double> values) {
         : (values[middle - 1] + values[middle]) / 2.0;
     size_t p90_index = static_cast<size_t>(std::ceil(values.size() * 0.90)) - 1;
     result.p90 = values[std::min(p90_index, values.size() - 1)];
+    result.p95 = values[static_cast<size_t>(std::ceil(values.size() * 0.95)) - 1];
     result.min = values.front();
     result.max = values.back();
     return result;
@@ -215,7 +230,7 @@ void print_summary(const char* name, const Summary& s) {
     std::cout << std::left << std::setw(18) << name
               << " mean=" << std::fixed << std::setprecision(3) << s.mean
               << " median=" << s.median
-              << " p90=" << s.p90
+              << " p90=" << s.p90 << " p95=" << s.p95
               << " min=" << s.min
               << " max=" << s.max << " ms\n";
 }
@@ -472,11 +487,13 @@ std::vector<Detection> process_with_timing(
 int main(int argc, char** argv) {
     rknn_context ctx = 0;
     rknn_tensor_mem* input_mem = nullptr;
+    std::vector<rknn_tensor_mem*> native_mems;
     try {
         Options opts = parse_args(argc, argv);
         std::vector<uint8_t> model = read_file(opts.model_path);
 
         uint32_t flags = opts.enable_sram ? RKNN_FLAG_ENABLE_SRAM : 0;
+        if (opts.native_outputs) flags |= RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE;
         if (opts.perf_detail) flags |= RKNN_FLAG_COLLECT_PERF_MASK;
         check_rknn(rknn_init(&ctx, model.data(), static_cast<uint32_t>(model.size()),
                              flags, nullptr),
@@ -551,6 +568,11 @@ int main(int argc, char** argv) {
             std::cout << "input_source=" << opts.input_path << '\n';
         }
 
+        std::vector<uint8_t> alternate;
+        if (!opts.alternate_input.empty()) {
+            alternate = read_file(opts.alternate_input);
+            if (alternate.size() != input.size()) throw std::runtime_error("alternate input size mismatch");
+        }
         rknn_input rknn_in{};
         rknn_in.index = 0;
         rknn_in.buf = input.data();
@@ -595,6 +617,24 @@ int main(int argc, char** argv) {
             }
         }
 
+        std::vector<rknn_tensor_attr> native_attrs(io_num.n_output);
+        if (opts.native_outputs) {
+            for (uint32_t i = 0; i < io_num.n_output; ++i) {
+                auto& a = native_attrs[i];
+                const auto& logical = output_attrs[i];
+                a.index = i;
+                check_rknn(rknn_query(ctx, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &a, sizeof(a)), "native output query");
+                print_tensor("native", i, a);
+                if (const char* error = RockchipYoloPostprocess::native_layout_error(logical, a))
+                    throw std::runtime_error("native output " + std::to_string(i) + ": " + error);
+                auto* mem = rknn_create_mem(ctx, a.size_with_stride);
+                if (!mem) throw std::runtime_error("native output allocation failed");
+                native_mems.push_back(mem);
+                outputs[i].buf = mem->virt_addr;
+                outputs[i].size = a.size_with_stride;
+            }
+        }
+
         YoloConfig yolo_config;
         yolo_config.conf_threshold = opts.conf_threshold;
         yolo_config.iou_threshold = opts.iou_threshold;
@@ -618,6 +658,7 @@ int main(int argc, char** argv) {
         std::vector<double> box_times;
         std::vector<double> nms_times;
 
+        unsigned iteration = 0, measured_frame = 0;
         auto run_once = [&](bool measured,
                             std::vector<double>& set_times,
                             std::vector<double>& run_times,
@@ -625,13 +666,17 @@ int main(int argc, char** argv) {
                             std::vector<double>& postprocess_times,
                             std::vector<double>& total_times,
                             std::vector<double>& perf_times) {
+            const auto& pixels = (iteration++ % 2 && !alternate.empty()) ? alternate : input;
             auto t0 = std::chrono::steady_clock::now();
             if (opts.input_mode == "zero-copy") {
-                std::memcpy(input_mem->virt_addr, input.data(), input.size());
+                std::memcpy(input_mem->virt_addr, pixels.data(), pixels.size());
             } else {
+                rknn_in.buf = const_cast<uint8_t*>(pixels.data());
                 check_rknn(rknn_inputs_set(ctx, 1, &rknn_in), "rknn_inputs_set");
             }
             auto t1 = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < native_mems.size(); ++i)
+                check_rknn(rknn_set_io_mem(ctx, native_mems[i], &native_attrs[i]), "bind native output");
             check_rknn(rknn_run(ctx, nullptr), "rknn_run");
             auto t2 = std::chrono::steady_clock::now();
 
@@ -640,8 +685,12 @@ int main(int argc, char** argv) {
                 ? rknn_query(ctx, RKNN_QUERY_PERF_RUN, &perf, sizeof(perf))
                 : -1;
 
-            check_rknn(rknn_outputs_get(ctx, io_num.n_output, outputs.data(), nullptr),
-                       "rknn_outputs_get");
+            if (opts.native_outputs) {
+                for (auto* mem : native_mems)
+                    check_rknn(rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_FROM_DEVICE), "sync native output");
+            } else {
+                check_rknn(rknn_outputs_get(ctx, io_num.n_output, outputs.data(), nullptr), "rknn_outputs_get");
+            }
             auto t3 = std::chrono::steady_clock::now();
 
             if (measured && opts.perf_detail && perf_detail_report.empty()) {
@@ -686,12 +735,32 @@ int main(int argc, char** argv) {
                         static_cast<int>(input_attr.dims[2]),
                         static_cast<int>(input_attr.dims[1]),
                         static_cast<int>(input_attr.dims[2]),
-                        static_cast<int>(input_attr.dims[1]));
+                        static_cast<int>(input_attr.dims[1]), opts.native_outputs);
                 }
             }
             auto t4 = std::chrono::steady_clock::now();
-            check_rknn(rknn_outputs_release(ctx, io_num.n_output, outputs.data()),
-                       "rknn_outputs_release");
+            if (measured && !opts.verify_prefix.empty()) {
+                // Diagnostic only: serialize logical elements in C,H,W order for a byte-exact comparison.
+                const auto prefix = opts.verify_prefix + "." + std::to_string(measured_frame++);
+                std::ofstream raw(prefix + ".bin", std::ios::binary), det(prefix + ".txt");
+                for (size_t i = 0; i < outputs.size(); ++i) {
+                    const auto& a = output_attrs[i];
+                    const auto* bytes = static_cast<const char*>(outputs[i].buf);
+                    const unsigned cells = a.dims[2] * a.dims[3];
+                    for (unsigned c = 0; c < a.dims[1]; ++c)
+                        for (unsigned cell = 0; cell < cells; ++cell)
+                            raw.put(bytes[opts.native_outputs ? ((c / 16) * cells + cell) * 16 + c % 16
+                                                              : c * cells + cell]);
+                }
+                det << std::hexfloat;
+                for (const auto& d : last_detections)
+                    det << d.class_id << ' ' << d.score << ' ' << d.x1 << ' ' << d.y1 << ' ' << d.x2 << ' ' << d.y2 << '\n';
+                raw.close();
+                det.close();
+                if (!raw || !det) throw std::runtime_error("verification dump failed");
+            }
+            if (!opts.native_outputs)
+                check_rknn(rknn_outputs_release(ctx, io_num.n_output, outputs.data()), "rknn_outputs_release");
 
             if (measured) {
                 set_times.push_back(elapsed_ms(t0, t1));
@@ -739,8 +808,8 @@ int main(int argc, char** argv) {
         std::cout << "--- results ---\n";
         print_summary(opts.input_mode == "zero-copy" ? "input_dma_copy" : "inputs_set",
                       summarize(set_times));
-        print_summary("rknn_run_wall", summarize(run_times));
-        print_summary("outputs_get", summarize(get_times));
+        print_summary(opts.native_outputs ? "bind_and_run" : "rknn_run_wall", summarize(run_times));
+        print_summary(opts.native_outputs ? "output_sync" : "outputs_get", summarize(get_times));
         if (!postprocess_times.empty()) {
             print_summary("postprocess", summarize(postprocess_times));
             print_summary("run_get_post", summarize(total_times));
@@ -763,10 +832,12 @@ int main(int argc, char** argv) {
             rknn_destroy_mem(ctx, input_mem);
             input_mem = nullptr;
         }
+        for (auto* mem : native_mems) rknn_destroy_mem(ctx, mem);
         rknn_destroy(ctx);
         return 0;
     } catch (const std::exception& e) {
         if (input_mem && ctx) rknn_destroy_mem(ctx, input_mem);
+        for (auto* mem : native_mems) rknn_destroy_mem(ctx, mem);
         if (ctx) rknn_destroy(ctx);
         std::cerr << "error: " << e.what() << '\n';
         return 1;

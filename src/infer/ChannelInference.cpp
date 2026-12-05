@@ -108,7 +108,7 @@ void ChannelInference::on_scheduled_result(const NpuInferenceResult& result) {
     const std::string key = summary_key(result.detections);
     if (key != last_summary_key_) {
         last_summary_key_ = key;
-        mqtt_queue_.push({cfg_.channel_id, mqtt_topic_, summarize(result.detections)}, 100);
+        mqtt_queue_.push_latest({cfg_.channel_id, mqtt_topic_, summarize(result.detections)});
     }
 }
 
@@ -471,7 +471,7 @@ void ChannelInference::run() {
             std::string key = summary_key(last_detections);
             if (key != last_summary_key_) {
                 last_summary_key_ = key;
-                mqtt_queue_.push({cfg_.channel_id, mqtt_topic_, summarize(last_detections)}, 100);
+                mqtt_queue_.push_latest({cfg_.channel_id, mqtt_topic_, summarize(last_detections)});
             }
         }
     }

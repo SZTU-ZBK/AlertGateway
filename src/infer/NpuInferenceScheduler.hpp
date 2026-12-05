@@ -98,6 +98,7 @@ public:
     using InferExecutor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&, NpuOutputBuffer&)>;
     using Preprocessor = std::function<bool(Frame&, size_t)>;
     using PreparedInferExecutor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&, size_t, NpuOutputBuffer&)>;
+    using OutputBuffers = std::vector<std::unique_ptr<NpuOutputBuffer>>;
     using Postprocessor = std::function<void(NpuOutputBuffer&, NpuInferenceResult&)>;
 
     explicit NpuInferenceScheduler(NpuSchedulerConfig config);
@@ -113,7 +114,7 @@ public:
                       std::vector<std::unique_ptr<NpuOutputBuffer>> buffers);
     void set_pipeline(std::vector<Preprocessor> preprocessors, std::vector<PreparedInferExecutor> executors,
                       std::vector<Postprocessor> postprocessors,
-                      std::vector<std::unique_ptr<NpuOutputBuffer>> buffers);
+                      std::vector<OutputBuffers> executor_buffers);
     void register_channel(NpuChannelConfig channel, Completion completion = {});
     void unregister_channel(const std::string& channel_id);
     bool submit(const std::string& channel_id, Frame frame);
@@ -123,6 +124,11 @@ public:
     NpuSchedulerStats stats() const;
 
 private:
+    struct OutputSlot;
+    struct OutputPool {
+        OutputBuffers buffers;
+        std::vector<size_t> free_slots;
+    };
     struct ChannelState;
     struct PendingJob;
     struct PostJob;
@@ -130,7 +136,8 @@ private:
 
     void configure_pipeline(std::vector<Preprocessor> preprocessors, std::vector<PreparedInferExecutor> executors,
                             std::vector<Postprocessor> postprocessors,
-                            std::vector<std::unique_ptr<NpuOutputBuffer>> buffers, size_t input_slots);
+                            std::vector<OutputBuffers> pools, size_t input_slots);
+    void release_output_locked(OutputSlot slot);
     void run_preprocess();
     void run(size_t npu_executor_index);
     void run_postprocess(size_t worker_index);
@@ -151,8 +158,7 @@ private:
     std::vector<PreparedInferExecutor> executors_;
     std::vector<std::unique_ptr<NpuInputState>> npu_input_states_;
     std::vector<Postprocessor> postprocessors_;
-    std::vector<std::unique_ptr<NpuOutputBuffer>> output_buffers_;
-    std::vector<size_t> free_output_slots_;
+    std::vector<OutputPool> output_pools_;
     size_t post_active_ = 0;
     std::map<std::string, ChannelState> channels_;
     std::vector<std::string> channel_order_;

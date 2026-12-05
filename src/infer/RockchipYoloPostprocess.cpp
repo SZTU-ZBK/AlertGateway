@@ -63,6 +63,21 @@ RockchipYoloPostprocess::RockchipYoloPostprocess(const YoloConfig& cfg) : cfg_(c
         target_set_.insert(target);
 }
 
+const char* RockchipYoloPostprocess::native_layout_error(const rknn_tensor_attr& logical,
+                                                        const rknn_tensor_attr& native) {
+    if (logical.fmt != RKNN_TENSOR_NCHW || logical.n_dims != 4 || logical.dims[0] != 1 ||
+        native.fmt != RKNN_TENSOR_NC1HWC2 || native.type != RKNN_TENSOR_INT8 ||
+        native.n_dims != 5 || native.dims[0] != 1 || native.dims[4] != 16)
+        return "expected batch-one INT8 NC1HWC2 with 16 channels per block";
+    if (native.dims[1] * 16 < logical.dims[1] || native.dims[2] != logical.dims[2] ||
+        native.dims[3] != logical.dims[3] || (native.w_stride && native.w_stride != native.dims[3]) ||
+        native.size_with_stride != static_cast<size_t>(native.dims[1]) * native.dims[2] * native.dims[3] * 16)
+        return "unsupported native shape or stride";
+    if (native.qnt_type != logical.qnt_type || native.zp != logical.zp || native.scale != logical.scale)
+        return "native quantization differs from logical output";
+    return nullptr;
+}
+
 bool RockchipYoloPostprocess::validate(
     const std::vector<rknn_tensor_attr>& attrs,
     int model_width,
@@ -118,7 +133,8 @@ std::vector<Detection> RockchipYoloPostprocess::process(
     int model_width,
     int model_height,
     int orig_width,
-    int orig_height) const {
+    int orig_height,
+    bool native_c16) const {
     std::string error;
     if (outputs.size() != attrs.size())
         throw std::runtime_error("Rockchip postprocess output/attribute count mismatch");
@@ -176,58 +192,85 @@ std::vector<Detection> RockchipYoloPostprocess::process(
         std::fill_n(best_scores, grid_len, -128);
         std::fill_n(best_classes, grid_len, -1);
 
-        // One NEON lane per cell; reuse the score-sum mask across classes.
-#if defined(__aarch64__)
-        struct ActiveBlock {
-            int first;
-            uint8x16_t mask;
-        };
-        std::vector<ActiveBlock> blocks;
-        constexpr int lanes = 16;
-        const int tail = grid_len / lanes * lanes;
-        const auto min_sum = vdupq_n_s8(sum_threshold);
-        const auto min_score = vdupq_n_s8(score_threshold);
-        for (int cell = 0; cell < tail; cell += lanes) {
-            const auto mask = vcgeq_s8(vld1q_s8(sum_tensor + cell), min_sum);
-            if (vmaxvq_u8(mask)) blocks.push_back({cell, mask});
-        }
-        for (int class_id = 0; class_id < num_classes; ++class_id) {
-            const auto* scores = score_tensor + class_id * grid_len;
-            const auto index = vdupq_n_s8(static_cast<int8_t>(class_id));
-            for (const auto& block : blocks) {
-                const int cell = block.first;
-                const auto score = vld1q_s8(scores + cell);
-                const auto best = vld1q_s8(best_scores + cell);
-                const auto eligible = vandq_u8(block.mask, vcgtq_s8(score, min_score));
-                const auto better = vandq_u8(eligible, vcgtq_s8(score, best));
-                vst1q_s8(best_scores + cell, vbslq_s8(better, score, best));
-                const auto classes = vld1q_s8(best_classes + cell);
-                vst1q_s8(best_classes + cell, vbslq_s8(better, index, classes));
-            }
-            for (int cell = tail; cell < grid_len; ++cell) {
-                if (sum_tensor[cell] < sum_threshold) continue;
-                const int8_t score = scores[cell];
-                if (score > score_threshold && score > best_scores[cell]) {
-                    best_scores[cell] = score;
-                    best_classes[cell] = static_cast<int8_t>(class_id);
-                }
-            }
-        }
-#else
-        // Restructured loops: loop over class_id on the outer level to make memory access 100% sequential
-        for (int class_id = 0; class_id < num_classes; ++class_id) {
-            const int8_t* class_scores = score_tensor + class_id * grid_len;
+        if (native_c16) {
+            constexpr int lanes = 16;
             for (int cell = 0; cell < grid_len; ++cell) {
-                if (sum_tensor[cell] < sum_threshold) continue;
-                int8_t score = class_scores[cell];
-                if (score > score_threshold && score > best_scores[cell]) {
-                    best_scores[cell] = score;
-                    best_classes[cell] = class_id;
+                if (sum_tensor[cell * lanes] < sum_threshold) continue;
+                int c = 0;
+#if defined(__aarch64__)
+                // NC1HWC2 中，同一网格的 16 个类别连续存放。
+                for (; c + lanes <= num_classes; c += lanes) {
+                    const int8_t* group = score_tensor + ((c / lanes) * grid_len + cell) * lanes;
+                    const int8_t score = vmaxvq_s8(vld1q_s8(group));
+                    if (score > score_threshold && score > best_scores[cell]) {
+                        best_scores[cell] = score;
+                        const auto first = std::find(group, group + lanes, score);
+                        best_classes[cell] = static_cast<int8_t>(c + (first - group));
+                    }
+                }
+#endif
+                for (; c < num_classes; ++c) {
+                    const int8_t score = score_tensor[((c / lanes) * grid_len + cell) * lanes + c % lanes];
+                    if (score > score_threshold && score > best_scores[cell]) {
+                        best_scores[cell] = score;
+                        best_classes[cell] = static_cast<int8_t>(c);
+                    }
                 }
             }
-        }
+        } else {
+            // One NEON lane per cell; reuse the score-sum mask across classes.
+#if defined(__aarch64__)
+            struct ActiveBlock {
+                int first;
+                uint8x16_t mask;
+            };
+            std::vector<ActiveBlock> blocks;
+            constexpr int lanes = 16;
+            const int tail = grid_len / lanes * lanes;
+            const auto min_sum = vdupq_n_s8(sum_threshold);
+            const auto min_score = vdupq_n_s8(score_threshold);
+            for (int cell = 0; cell < tail; cell += lanes) {
+                const auto mask = vcgeq_s8(vld1q_s8(sum_tensor + cell), min_sum);
+                if (vmaxvq_u8(mask)) blocks.push_back({cell, mask});
+            }
+            for (int class_id = 0; class_id < num_classes; ++class_id) {
+                const auto* scores = score_tensor + class_id * grid_len;
+                const auto index = vdupq_n_s8(static_cast<int8_t>(class_id));
+                for (const auto& block : blocks) {
+                    const int cell = block.first;
+                    const auto score = vld1q_s8(scores + cell);
+                    const auto best = vld1q_s8(best_scores + cell);
+                    const auto eligible = vandq_u8(block.mask, vcgtq_s8(score, min_score));
+                    const auto better = vandq_u8(eligible, vcgtq_s8(score, best));
+                    vst1q_s8(best_scores + cell, vbslq_s8(better, score, best));
+                    const auto classes = vld1q_s8(best_classes + cell);
+                    vst1q_s8(best_classes + cell, vbslq_s8(better, index, classes));
+                }
+                for (int cell = tail; cell < grid_len; ++cell) {
+                    if (sum_tensor[cell] < sum_threshold) continue;
+                    const int8_t score = scores[cell];
+                    if (score > score_threshold && score > best_scores[cell]) {
+                        best_scores[cell] = score;
+                        best_classes[cell] = static_cast<int8_t>(class_id);
+                    }
+                }
+            }
+#else
+            // Restructured loops: loop over class_id on the outer level to make memory access 100% sequential
+            for (int class_id = 0; class_id < num_classes; ++class_id) {
+                const int8_t* class_scores = score_tensor + class_id * grid_len;
+                for (int cell = 0; cell < grid_len; ++cell) {
+                    if (sum_tensor[cell] < sum_threshold) continue;
+                    int8_t score = class_scores[cell];
+                    if (score > score_threshold && score > best_scores[cell]) {
+                        best_scores[cell] = score;
+                        best_classes[cell] = class_id;
+                    }
+                }
+            }
 
 #endif
+        }
 
         // Loop over cells sequentially to construct candidates
         for (int row = 0; row < grid_h; ++row) {
@@ -243,9 +286,11 @@ std::vector<Detection> RockchipYoloPostprocess::process(
                     continue;
 
                 std::array<float, kMaxDflValues> dfl_logits{};
-                for (int i = 0; i < 4 * dfl_len; ++i)
-                    dfl_logits[i] =
-                        dequantize(box_tensor[i * grid_len + cell], box_attr);
+                for (int i = 0; i < 4 * dfl_len; ++i) {
+                    const int offset = native_c16 ? ((i / 16) * grid_len + cell) * 16 + i % 16
+                                                  : i * grid_len + cell;
+                    dfl_logits[i] = dequantize(box_tensor[offset], box_attr);
+                }
                 float distances[4];
                 compute_dfl(dfl_logits.data(), dfl_len, distances);
 

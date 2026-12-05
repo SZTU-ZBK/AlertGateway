@@ -18,11 +18,23 @@
 
 namespace {
 
-// 各槽位独占应用内存，跨 context 复用，但同一时刻只属于一个任务。
+// 槽位可能比执行器晚析构，最后一个引用负责销毁创建这些 DMA 缓冲的 context。
+struct RknnContext {
+    rknn_context handle = 0;
+    ~RknnContext() {
+        if (handle) rknn_destroy(handle);
+    }
+};
+
 struct RknnOutputBuffer final : NpuOutputBuffer {
+    std::shared_ptr<RknnContext> context;
+    std::vector<rknn_tensor_mem*> native_memory;
     std::vector<std::vector<float>> floats;
-    std::vector<std::vector<int8_t>> quantized;
     std::vector<rknn_output> outputs;
+
+    ~RknnOutputBuffer() override {
+        for (auto* mem : native_memory) rknn_destroy_mem(context->handle, mem);
+    }
 };
 
 struct LetterboxGeometry {
@@ -135,7 +147,7 @@ struct RknnNpuExecutor::Impl {
     std::string path;
     std::string output_layout;
     YoloConfig yolo;
-    rknn_context context = 0;
+    std::shared_ptr<RknnContext> context;
     rknn_tensor_mem* input_memory[2]{};
     rknn_tensor_attr input_attribute{};
     int output_count = 0;
@@ -144,6 +156,7 @@ struct RknnNpuExecutor::Impl {
     int model_width = 0;
     int model_height = 0;
     std::vector<rknn_tensor_attr> output_attributes;
+    std::vector<rknn_tensor_attr> native_output_attributes;
     std::vector<uint8_t> cpu_rgb;
     bool started = false;
 };
@@ -175,18 +188,21 @@ bool RknnNpuExecutor::start(std::string* error) {
     model_file.read(model.data(), static_cast<std::streamsize>(model_size));
     if (!model_file) return fail("cannot read model: " + impl_->path);
 
-    int ret = rknn_init(&impl_->context, model.data(), model.size(), RKNN_FLAG_ENABLE_SRAM, nullptr);
+    impl_->context = std::make_shared<RknnContext>();
+    uint32_t flags = RKNN_FLAG_ENABLE_SRAM;
+    if (impl_->output_layout == "rockchip_dfl") flags |= RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE;
+    int ret = rknn_init(&impl_->context->handle, model.data(), model.size(), flags, nullptr);
     if (ret != RKNN_SUCC) return fail("rknn_init failed: " + std::to_string(ret));
-    ret = rknn_set_core_mask(impl_->context, static_cast<rknn_core_mask>(core_mask_));
+    ret = rknn_set_core_mask(impl_->context->handle, static_cast<rknn_core_mask>(core_mask_));
     if (ret != RKNN_SUCC) return fail("rknn_set_core_mask failed: " + std::to_string(ret));
 
     rknn_input_output_num io{};
-    ret = rknn_query(impl_->context, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io));
+    ret = rknn_query(impl_->context->handle, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io));
     if (ret != RKNN_SUCC || io.n_input != 1) return fail("invalid RKNN input/output contract");
     impl_->output_count = io.n_output;
     rknn_tensor_attr input{};
     input.index = 0;
-    ret = rknn_query(impl_->context, RKNN_QUERY_INPUT_ATTR, &input, sizeof(input));
+    ret = rknn_query(impl_->context->handle, RKNN_QUERY_INPUT_ATTR, &input, sizeof(input));
     if (ret != RKNN_SUCC || input.n_dims != 4 || input.fmt != RKNN_TENSOR_NHWC) return fail("invalid RKNN input tensor");
     impl_->model_height = static_cast<int>(input.dims[1]);
     impl_->model_width = static_cast<int>(input.dims[2]);
@@ -196,7 +212,7 @@ bool RknnNpuExecutor::start(std::string* error) {
     for (int index = 0; index < impl_->output_count; ++index) {
         auto& attribute = impl_->output_attributes[index];
         attribute.index = index;
-        ret = rknn_query(impl_->context, RKNN_QUERY_OUTPUT_ATTR, &attribute, sizeof(attribute));
+        ret = rknn_query(impl_->context->handle, RKNN_QUERY_OUTPUT_ATTR, &attribute, sizeof(attribute));
         if (ret != RKNN_SUCC) return fail("RKNN_QUERY_OUTPUT_ATTR failed: " + std::to_string(index));
         if (impl_->output_layout == "decoded") {
             if (attribute.n_elems == 4 * 8400) impl_->box_output_index = index;
@@ -211,18 +227,27 @@ bool RknnNpuExecutor::start(std::string* error) {
         if (!RockchipYoloPostprocess(impl_->yolo).validate(impl_->output_attributes, impl_->model_width, impl_->model_height, &validation_error)) {
             return fail("rockchip_dfl output contract mismatch: " + validation_error);
         }
+        impl_->native_output_attributes.resize(io.n_output);
+        for (uint32_t i = 0; i < io.n_output; ++i) {
+            auto& native = impl_->native_output_attributes[i];
+            native.index = i;
+            ret = rknn_query(impl_->context->handle, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &native, sizeof(native));
+            if (ret != RKNN_SUCC) return fail("native output query failed at index " + std::to_string(i));
+            if (const char* reason = RockchipYoloPostprocess::native_layout_error(impl_->output_attributes[i], native))
+                return fail("native output " + std::to_string(i) + ": " + reason);
+        }
     }
 
     const uint32_t bytes = input.size_with_stride > 0 ? input.size_with_stride : input.size;
     for (auto& memory : impl_->input_memory) {
-        memory = rknn_create_mem(impl_->context, bytes);
+        memory = rknn_create_mem(impl_->context->handle, bytes);
         if (!memory) return fail("rknn_create_mem(input) failed");
     }
     input.pass_through = 0;
     input.type = RKNN_TENSOR_UINT8;
     input.fmt = RKNN_TENSOR_NHWC;
     impl_->input_attribute = input;
-    ret = rknn_set_io_mem(impl_->context, impl_->input_memory[0], &impl_->input_attribute);
+    ret = rknn_set_io_mem(impl_->context->handle, impl_->input_memory[0], &impl_->input_attribute);
     if (ret != RKNN_SUCC) return fail("rknn_set_io_mem(input) failed: " + std::to_string(ret));
     impl_->started = true;
     std::cout << "[NpuExecutor] RKNN context ready, core_mask=" << core_mask_ << " SRAM input_bytes=" << bytes << "\n" << std::flush;
@@ -233,14 +258,11 @@ void RknnNpuExecutor::stop() {
     if (!impl_) return;
     for (auto& memory : impl_->input_memory) {
         if (memory && impl_->context) {
-            rknn_destroy_mem(impl_->context, memory);
+            rknn_destroy_mem(impl_->context->handle, memory);
             memory = nullptr;
         }
     }
-    if (impl_->context) {
-        rknn_destroy(impl_->context);
-        impl_->context = 0;
-    }
+    impl_->context.reset();
     impl_->started = false;
 }
 
@@ -252,8 +274,11 @@ std::unique_ptr<NpuOutputBuffer> RknnNpuExecutor::make_output_buffer() const {
     auto buffer = std::make_unique<RknnOutputBuffer>();
     const bool decoded = impl_->output_layout == "decoded";
     buffer->outputs.resize(impl_->output_count);
-    buffer->floats.resize(impl_->output_count);
-    buffer->quantized.resize(impl_->output_count);
+    if (decoded) buffer->floats.resize(impl_->output_count);
+    else {
+        buffer->context = impl_->context;
+        buffer->native_memory.reserve(impl_->output_count);
+    }
     for (int i = 0; i < impl_->output_count; ++i) {
         const auto& attr = impl_->output_attributes[i];
         auto& output = buffer->outputs[i];
@@ -265,9 +290,12 @@ std::unique_ptr<NpuOutputBuffer> RknnNpuExecutor::make_output_buffer() const {
             output.buf = buffer->floats[i].data();
             output.size = attr.n_elems * sizeof(float);
         } else {
-            buffer->quantized[i].resize(attr.size);
-            output.buf = buffer->quantized[i].data();
-            output.size = attr.size;
+            const auto bytes = impl_->native_output_attributes[i].size_with_stride;
+            auto* mem = rknn_create_mem(buffer->context->handle, bytes);
+            if (!mem) throw std::runtime_error("rknn_create_mem(output " + std::to_string(i) + ") failed");
+            buffer->native_memory.push_back(mem);
+            output.buf = mem->virt_addr;
+            output.size = bytes;
         }
     }
     return buffer;
@@ -288,7 +316,7 @@ NpuInferenceScheduler::Postprocessor RknnNpuExecutor::make_postprocessor() const
     return [processor, attrs = impl_->output_attributes, width = impl_->model_width, height = impl_->model_height]
            (NpuOutputBuffer& storage, NpuInferenceResult& result) {
         result.detections = processor->process(static_cast<RknnOutputBuffer&>(storage).outputs,
-            attrs, width, height, result.frame_width, result.frame_height);
+            attrs, width, height, result.frame_width, result.frame_height, true);
     };
 }
 
@@ -320,23 +348,32 @@ NpuInferenceResult RknnNpuExecutor::infer(const NpuChannelConfig& channel, const
     result.success = false;
     const auto started_at = std::chrono::steady_clock::now();
     auto* input = impl_->input_memory[input_slot];
-    if (rknn_set_io_mem(impl_->context, input, &impl_->input_attribute) != RKNN_SUCC) return result;
+    if (rknn_set_io_mem(impl_->context->handle, input, &impl_->input_attribute) != RKNN_SUCC) return result;
     const auto bound_at = std::chrono::steady_clock::now();
-    const int sync_ret = rknn_mem_sync(impl_->context, input, RKNN_MEMORY_SYNC_TO_DEVICE);
+    const int sync_ret = rknn_mem_sync(impl_->context->handle, input, RKNN_MEMORY_SYNC_TO_DEVICE);
     const auto synced_at = std::chrono::steady_clock::now();
     if (sync_ret != RKNN_SUCC) return result;
-    const int run_ret = rknn_run(impl_->context, nullptr);
-    if (run_ret != RKNN_SUCC) return result;
+    auto& buffer = static_cast<RknnOutputBuffer&>(storage);
+    const auto ctx = impl_->context->handle;
+    for (size_t i = 0; i < buffer.native_memory.size(); ++i) {
+        if (rknn_set_io_mem(ctx, buffer.native_memory[i], &impl_->native_output_attributes[i]) != RKNN_SUCC)
+            return result;
+    }
+    if (rknn_run(ctx, nullptr) != RKNN_SUCC) return result;
 
-    auto& outputs = static_cast<RknnOutputBuffer&>(storage).outputs;
-    if (rknn_outputs_get(impl_->context, impl_->output_count, outputs.data(), nullptr) != RKNN_SUCC) return result;
-    // is_prealloc=1：release 结束 SDK 输出使用；应用缓冲由输出池持有到后处理结束。
-    const int release_ret = rknn_outputs_release(impl_->context, impl_->output_count, outputs.data());
-    if (release_ret != RKNN_SUCC) return result;
+    if (impl_->output_layout == "rockchip_dfl") {
+        for (auto* mem : buffer.native_memory) {
+            if (rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC) return result;
+        }
+    } else {
+        auto& outputs = buffer.outputs;
+        if (rknn_outputs_get(ctx, impl_->output_count, outputs.data(), nullptr) != RKNN_SUCC) return result;
+        if (rknn_outputs_release(ctx, impl_->output_count, outputs.data()) != RKNN_SUCC) return result;
+    }
     const auto completed_at = std::chrono::steady_clock::now();
     result.input_bind_ms = elapsed_ms(started_at, bound_at);
     result.input_sync_ms = elapsed_ms(bound_at, synced_at);
-    result.npu_ms = elapsed_ms(synced_at, completed_at); // 包含 outputs_get 等待完成的时间。
+    result.npu_ms = elapsed_ms(synced_at, completed_at); // 从输入同步完成到输出可读。
     result.success = true;
     return result;
 }

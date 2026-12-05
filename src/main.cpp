@@ -303,12 +303,14 @@ int main(int argc, char* argv[]) {
             std::vector<NpuInferenceScheduler::Postprocessor> postprocessors;
             for (int i = 0; i < scheduler_config.postprocess_workers; ++i)
                 postprocessors.push_back(npu_executors.front()->make_postprocessor());
-            std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
-            const size_t buffer_count = channels.size() * scheduler_config.postprocess_queue_capacity +
-                                        scheduler_config.postprocess_workers + masks.size();
-            for (size_t i = 0; i < buffer_count; ++i)
-                buffers.push_back(npu_executors.front()->make_output_buffer());
-            npu_scheduler->set_pipeline(std::move(preprocessors), std::move(callbacks), std::move(postprocessors), std::move(buffers));
+            constexpr size_t output_slot_count = 3 * 2; // RK3588 三核，每核两个输出帧槽。
+            const size_t slots_per_executor = output_slot_count / npu_executors.size();
+            std::vector<NpuInferenceScheduler::OutputBuffers> pools;
+            for (const auto& executor : npu_executors) {
+                auto& pool = pools.emplace_back();
+                for (size_t i = 0; i < slots_per_executor; ++i) pool.push_back(executor->make_output_buffer());
+            }
+            npu_scheduler->set_pipeline(std::move(preprocessors), std::move(callbacks), std::move(postprocessors), std::move(pools));
             npu_scheduler->start();
             std::cout << "[NpuScheduler] mode=" << scheduler_config.mode
                       << " workers=" << masks.size()
@@ -316,7 +318,7 @@ int main(int argc, char* argv[]) {
                       << " infer_capacity_per_channel=" << scheduler_config.inference_queue_capacity
                       << " post_workers=" << scheduler_config.postprocess_workers
                       << " post_capacity_per_channel=" << scheduler_config.postprocess_queue_capacity
-                      << " output_buffers=" << buffer_count
+                      << " output_buffers=" << output_slot_count << " output_slots_per_executor=" << slots_per_executor
                       << " cores=" << (scheduler_config.mode == "global_pool" ? "[0],[1],[2]" : "[0,1,2]")
                       << "\n";
         }

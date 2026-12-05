@@ -94,8 +94,8 @@ void preprocess_overlaps_infer() {
         output.channel = c.channel_id;
         return NpuInferenceResult{};
     };
-    std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
-    for (int i = 0; i < 3; ++i) buffers.push_back(std::make_unique<Output>());
+    std::vector<NpuInferenceScheduler::OutputBuffers> buffers(1);
+    for (int i = 0; i < 3; ++i) buffers[0].push_back(std::make_unique<Output>());
     scheduler.set_pipeline({prepare}, {infer}, {check_output, check_output}, std::move(buffers));
     scheduler.register_channel({"one", 1000, 1}, [&](const NpuInferenceResult& r) {
         assert(r.success && r.frame_id == static_cast<uint64_t>(completed + 1));
@@ -150,8 +150,9 @@ void single_preprocessor_serves_three_workers() {
             return NpuInferenceResult{};
         });
     }
-    std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
-    for (int i = 0; i < 6; ++i) buffers.push_back(std::make_unique<Output>());
+    std::vector<NpuInferenceScheduler::OutputBuffers> buffers(3);
+    for (auto& pool : buffers)
+        for (int i = 0; i < 2; ++i) pool.push_back(std::make_unique<Output>());
     scheduler.set_pipeline(std::move(preprocessors), std::move(executors),
                            {check_output, check_output}, std::move(buffers));
     for (int channel = 0; channel < 3; ++channel)
@@ -172,6 +173,64 @@ void single_preprocessor_serves_three_workers() {
     for (const auto& slots : used_slots) assert(slots == 3);
     first_infer.release();
     await([&] { return completed == 6; });
+    scheduler.stop();
+    check_idle(scheduler);
+}
+
+// 挂起读取 0A 的后处理，依次占满六槽，再检查归还后继续派发。
+void per_core_double_buffer() {
+    auto cfg = config();
+    cfg.postprocess_workers = 1;
+    NpuInferenceScheduler scheduler(cfg);
+    Gate release_post;
+    std::atomic<bool> reading{false};
+    std::atomic<int> written{0};
+    std::vector<NpuInferenceScheduler::OutputBuffers> pools(3);
+    std::vector<NpuInferenceScheduler::Preprocessor> prepare(3, [](Frame&, size_t) { return true; });
+    std::vector<NpuInferenceScheduler::PreparedInferExecutor> infer;
+    for (size_t core = 0; core < pools.size(); ++core) {
+        auto& pool = pools[core];
+        pool.push_back(std::make_unique<Output>());
+        pool.push_back(std::make_unique<Output>());
+        infer.emplace_back([&, core, a = pool[0].get(), b = pool[1].get()]
+                           (const NpuChannelConfig& ch, const Frame& f, size_t, NpuOutputBuffer& buf) {
+            assert(&buf == a || &buf == b);
+            if (f.frame_id <= 6) {
+                assert(core == (f.frame_id - 1) % 3);
+                assert(&buf == (f.frame_id <= 3 ? a : b));
+            }
+            auto& output = static_cast<Output&>(buf);
+            output.frame = f.frame_id;
+            output.channel = ch.channel_id;
+            ++written;
+            return NpuInferenceResult{};
+        });
+    }
+    scheduler.set_pipeline(std::move(prepare), std::move(infer), {
+        [&](NpuOutputBuffer& buf, NpuInferenceResult& r) {
+            if (r.frame_id == 1) {
+                reading = true;
+                release_post.wait();
+            }
+            check_output(buf, r);
+        }}, std::move(pools));
+    for (int i = 1; i <= 7; ++i) scheduler.register_channel({std::to_string(i), 1000, 1});
+    scheduler.start();
+    for (int i = 1; i <= 6; ++i) {
+        assert(scheduler.submit(std::to_string(i), frame(i)));
+        await([&] { return written == i; });
+        if (i == 1) await([&] { return reading.load(); });
+    }
+    assert(scheduler.stats().buffers_in_use == 6);
+    assert(scheduler.submit("7", frame(7)));
+    assert(scheduler.stats().dispatched == 6);
+    release_post.release();
+    await([&] { return scheduler.stats().completed == 7; });
+    scheduler.stop();
+    check_idle(scheduler);
+    scheduler.start();
+    assert(scheduler.submit("7", frame(8)));
+    await([&] { return scheduler.stats().completed == 8; });
     scheduler.stop();
     check_idle(scheduler);
 }
@@ -353,6 +412,9 @@ void cancellation(bool unregister) {
     scheduler.start();
     scheduler.submit("one", frame(1));
     await([&] { return in_callback.load(); });
+    // 回调仍在执行，但已解码的输出槽必须归还，后续任务可复用它。
+    assert(scheduler.stats().post_active == 1);
+    assert(scheduler.stats().buffers_in_use == 0);
     for (int id = 2; id <= 4; ++id) {
         scheduler.submit("one", frame(id));
         await([&] { return scheduler.stats().post_queued == static_cast<size_t>(id - 1); });
@@ -459,6 +521,7 @@ void detailed_post_timings() {
 int main() {
     preprocess_overlaps_infer();
     single_preprocessor_serves_three_workers();
+    per_core_double_buffer();
     output_pool_exhaustion();
     per_channel_backpressure(1);
     per_channel_backpressure(3);
