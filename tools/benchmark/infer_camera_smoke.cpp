@@ -13,7 +13,7 @@
 #include "common/BlockingQueue.hpp"
 #include "common/Frame.hpp"
 #include "common/SharedDetections.hpp"
-#include "infer/InferThread.hpp"
+#include "infer/ChannelInference.hpp"
 
 using json = nlohmann::json;
 
@@ -67,19 +67,20 @@ int main(int argc, char** argv) {
         };
 
         BlockingQueue<Frame> enc_queue(1);
-        BlockingQueue<Frame> infer_queue(2);
-        BlockingQueue<std::string> mqtt_queue(16);
+        BlockingQueue<MqttMessage> mqtt_queue(16);
         SharedDetections shared_detections;
-        CaptureThread capture(camera, enc_queue, infer_queue);
-        InferThread infer(model, detection, ImageProcessingConfig{}, infer_queue, mqtt_queue,
-                          shared_detections);
+        ChannelInference infer(model, detection, mqtt_queue,
+                          cfg.at("mqtt").at("topic").get<std::string>(), shared_detections);
+        CaptureThread capture(camera, enc_queue, [&infer](Frame frame) {
+            return infer.submit(std::move(frame));
+        });
 
         std::atomic<bool> drain_running{true};
         std::thread drain_thread([&] {
             while (drain_running) {
                 Frame frame;
                 enc_queue.pop(frame, 50);
-                std::string message;
+                MqttMessage message;
                 mqtt_queue.pop(message, 0);
             }
         });

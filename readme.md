@@ -117,7 +117,7 @@ MPP 编码和 RTMP 回推验证，但仍保持为独立候选，不替换 V4L2 �
 采集/拉流、推理、编码三条线程通过独立队列解耦：视频源同时向编码队列（阻塞、不丢帧）和推理队列（非阻塞、可丢帧，始终推理最新帧）推送数据，推理速度不决定编码推流帧率，编码线程稳定运行在视频源帧率。推理结果通过线程安全的共享结构传递给编码线程叠加画框，两条线程互不阻塞。
 
 ### NPU 推理性能
-- **Rockchip 官方九输出 INT8 模型**：生产配置默认使用 `model/yolov8s_rockchip_dfl.rknn` 和 `model.output_layout=rockchip_dfl`，在 CPU 端完成 DFL、坐标解码和 NMS
+- **Rockchip 九输出 INT8 模型**：生产配置默认使用 `model/yolov8n_rockchip_dfl.rknn` 和 `model.output_layout=rockchip_dfl`，在 CPU 端完成 DFL、坐标解码和 NMS
 - **后处理循环优化**：重构类别筛选内层循环为顺序内存访问，改善 L1/L2 缓存命中，后处理中位数从 4.14 ms 降至 2.86 ms（降幅 31%）
 - **Zero-copy 输入 + RGA 硬件预处理**：视频源 YUYV / NV12 帧通过 RGA 一次性完成颜色空间转换与缩放，直接写入 NPU DMA 输入缓冲区
 - 各实验详情见 `docs/YOLOv8s-RK3588推理优化实验记录.md`
@@ -212,7 +212,7 @@ AlertGateway/
 ```json
 {
   "active_config": "config_4k_18mbps.json",
-  "model": { "path": "model/yolov8s_rockchip_dfl.rknn", "output_layout": "rockchip_dfl", "conf_threshold": 0.25, "iou_threshold": 0.45 },
+  "model": { "path": "model/yolov8n_rockchip_dfl.rknn", "output_layout": "rockchip_dfl", "conf_threshold": 0.25, "iou_threshold": 0.45 },
   "detection": { "target_classes": ["cell phone", "cup", "keyboard", "mouse", "laptop", "book"], "report_interval_sec": 1 },
   "stream": { "draw_detection_labels": true },
   "mqtt": { "broker": "192.168.0.168", "port": 1883, "topic": "desk/detect", "client_id": "AlertGateway-01" }
@@ -327,44 +327,25 @@ bash start.sh stop
 
 ## 编译
 
-### 依赖
-
-板子上：
-- librknnrt.so（预装）
-- librockchip_mpp.so（预装）
-- librga.so（预装）
-- libpaho-mqtt3as.so / libpaho-mqttpp3.so
-
-WSL2 交叉编译工具链：
-- aarch64-linux-gnu-g++ 11.4.0
-- 板端 sysroot，默认路径为 `/home/rambos/sysroot`，需包含板端 FFmpeg-rockchip 6.1 头文件和 arm64 库
-
-交叉编译时链接用的 `.so`（`third_party/rknn/librknnrt.so`、`third_party/rga/lib/librga.so.2.1.0`、
-`third_party/paho/libpaho-mqtt3as.so.1`、`libpaho-mqttpp3.so.1`）属于板子厂商的预编译二进制，未随仓库提交（见 `.gitignore`）。
-首次 clone 后需要从板子上把对应版本的 `.so` 拷到 `third_party/` 同名路径下，并准备实际运行用的 `model/yolov8s_rockchip_dfl.rknn`，再执行编译和部署。
-
-### 编译命令
+当前 ATK-DLRK3588（Buildroot、FFmpeg 4.4.1）的本地交叉编译依赖在
+`third_party/atk-arm64`（GCC、FFmpeg 头文件和板端链接库）及
+`third_party/paho/install-arm64`（Paho 头文件和 ARM64 库）。
+这些文件由本机准备，`third_party` 不随 Git 分发。默认使用 SDK GCC 配套的 libc sysroot，
+配套板端链接库由 CMake 单独添加。
 
 ```bash
-# WSL2 上
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-toolchain.cmake
-cmake --build build -j$(nproc)
-
-# 传到 192.168.0.200 板
-scp build/AlertGateway firefly@192.168.0.200:~/AlertGateway/
-scp config/config.json config/config_4k_18mbps.json firefly@192.168.0.200:~/AlertGateway/config/
-```
-
-如果 sysroot 或 RKNN 链接 stub 不在默认路径，可显式传入：
-
-```bash
-cmake -B build \
+cmake -S . -B build-atk-arm64 \
   -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-toolchain.cmake \
-  -DALERTGATEWAY_SYSROOT=/path/to/sysroot \
-  -DRKNN_LIB_PATH=/path/to/librknnrt.so
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-atk-arm64 -j4
 ```
 
----
+默认依赖目录内有 `third_party/atk-arm64/ffmpeg-rkmpp` 时，CMake 使用其中配套的
+FFmpeg 4.4.1 RKMPP 头文件和链接库。构建产物、Paho 和这套 FFmpeg 运行库
+收集到 `build-atk-arm64/deploy`，运行 `./upload_to_board.sh` 一起上传。
+FFmpeg 库随应用部署，板端 `start.sh` 优先加载应用目录里的版本。
+若有与目标镜像配套的完整 sysroot，可在新构建目录配置时用
+`-DALERTGATEWAY_SYSROOT=/path/to/sysroot` 指定。切换工具链或镜像时使用新的构建目录。
 
 ## 运行
 
@@ -444,3 +425,18 @@ cd ~/AlertGateway
 ## License
 
 本项目代码以 MIT License 开源，见 `LICENSE`。`third_party/` 下的头文件（RKNN、MPP、RGA、Paho MQTT、nlohmann/json）保留各自上游的原始授权条款。
+
+
+### 多路 NPU 共享执行器
+
+四路配置默认使用 `npu_scheduler.mode: "global_pool"` 和 `core_ids: [0,1,2]`：
+三个工作线程各自拥有一个 RKNN 模型上下文，分别固定到 Core0、Core1、Core2；
+四路视频共享公平选帧、最新帧替换和每路检测帧率控制，同一通道的结果回调完成后才调度下一帧。
+该模式仅支持 `[0,1,2]`，不支持任意核心组合。预处理、推理及后处理仍在各执行器内串行完成。
+
+`global_serial` 保留一个执行器，使用 `core_mask: "0_1_2"`；省略 mode 时仍默认串行。
+`core_mask` 保留兼容并要求为 `0_1_2`；pool 模式的实际绑定由 core_ids 决定。
+`enabled: false` 仍使用原独立推理路径。每路由 model.target_infer_fps 独立限频，不再要求配置全局预算或校验各路目标之和。
+恢复串行只需将 mode 改为 global_serial；无需改变视频码率或模型。
+
+多执行器忙碌比例按执行器数量归一化，表示工作线程占用，不等于硬件 NPU 利用率。

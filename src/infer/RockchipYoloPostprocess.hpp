@@ -17,6 +17,7 @@ class RockchipYoloPostprocess {
 public:
     explicit RockchipYoloPostprocess(const YoloConfig& cfg);
 
+    static const char* native_layout_error(const rknn_tensor_attr& logical, const rknn_tensor_attr& native);
     bool validate(const std::vector<rknn_tensor_attr>& attrs,
                   int model_width,
                   int model_height,
@@ -28,7 +29,8 @@ public:
         int model_width,
         int model_height,
         int orig_width,
-        int orig_height) const;
+        int orig_height,
+        bool native_c16 = false) const;
 
 private:
     float iou(const Detection& a, const Detection& b) const;

@@ -1,9 +1,8 @@
 {
   "npu_scheduler": {
     "enabled": true,
-    "mode": "global_serial",
+    "mode": "global_pool", "core_ids": [0, 1, 2],
     "core_mask": "0_1_2",
-    "global_target_fps": 29,
     "max_frame_age_ms": 250,
     "stats_interval_sec": 10
   },
@@ -12,7 +11,7 @@
     "output_layout": "rockchip_dfl",
     "conf_threshold": 0.25,
     "iou_threshold": 0.45,
-    "target_infer_fps": 7,
+    "target_infer_fps": 30,
     "npu_weight": 1
   },
   "detection": {
@@ -26,17 +25,13 @@
   },
   "mqtt": {
     "broker": "192.168.0.168",
-    "port": 1883
-  },
-  "image_processing": {
-    "thumbnail": {"enabled": false, "width": 320, "height": 180, "on_detection_only": true},
-    "roi": {"enabled": false, "regions": [], "filter_outside": true, "track_dwell_sec": 0},
-    "tiling": {"enabled": false, "grid_cols": 2, "grid_rows": 1, "overlap_ratio": 0.1, "merge_iou_threshold": 0.45}
+    "port": 1883,
+    "client_id": "AlertGateway-four4k1080-a"
   },
   "channels": [
-    {"id": "1", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_a", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_1"}, "mqtt": {"topic": "desk/four4k1080/a", "client_id": "AlertGateway-four4k1080-a"}},
-    {"id": "2", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_b", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_2"}, "mqtt": {"topic": "desk/four4k1080/b", "client_id": "AlertGateway-four4k1080-b"}},
-    {"id": "3", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_c", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_3"}, "mqtt": {"topic": "desk/four4k1080/c", "client_id": "AlertGateway-four4k1080-c"}},
-    {"id": "4", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_d", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_4"}, "mqtt": {"topic": "desk/four4k1080/d", "client_id": "AlertGateway-four4k1080-d"}}
+    {"id": "1", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_a", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_1"}, "mqtt": {"topic": "desk/four4k1080/a"}},
+    {"id": "2", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_b", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_2"}, "mqtt": {"topic": "desk/four4k1080/b"}},
+    {"id": "3", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_c", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_3"}, "mqtt": {"topic": "desk/four4k1080/c"}},
+    {"id": "4", "source": {"type": "pull_stream", "url": "rtmp://192.168.0.168/live/alertgateway_4k_source_d", "width": 3840, "height": 2160, "output_width": 1920, "output_height": 1080, "fps": 30, "reconnect_sec": 5, "hardware_decode": true}, "stream": {"sink": "fixed_rtmp", "rtmp_url": "rtmp://192.168.0.168/live/alertgateway_channel_4"}, "mqtt": {"topic": "desk/four4k1080/d"}}
   ]
 }

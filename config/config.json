@@ -1,7 +1,7 @@
 {
   "active_config": "config_test.json",
   "model": {
-    "path": "model/yolov8s_rockchip_dfl.rknn",
+    "path": "model/yolov8n_rockchip_dfl.rknn",
     "output_layout": "rockchip_dfl",
     "conf_threshold": 0.25,
     "iou_threshold": 0.45,

@@ -10,7 +10,7 @@
 //   enc_queue(1)    — 采集→编码，容量=1 形成背压，防止采集过快堆积
 //   infer_queue(2)  — 采集→推理，push 用 timeout=0（非阻塞），推理忙时直接丢帧
 //   stream_queue(2) — 编码→推流，容量=2 平滑编码抖动（~137ms 缓冲）
-//   mqtt_queue(16)  — 推理→MQTT，容量大避免 MQTT 网络延迟反压推理线程
+//   mqtt_queue(16 × 通道数) — 各路推理→共享 MQTT，满时淘汰最旧消息
 //
 // close() 后所有阻塞的 push/pop 立即返回 false，线程可据此退出循环。
 template<typename T>
@@ -39,7 +39,7 @@ public:
     }
 
     // 最新帧语义：队列满时淘汰尚未消费的旧项，再写入新项。
-    // 用于采集→推理链路，保证推理开始时拿到的永远是最近画面，而不是最早积压画面。
+    // 用于采集→推理及 MQTT 上报链路，避免队列满时阻塞生产者。
     bool push_latest(T item, size_t* replaced = nullptr) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (closed_) return false;
@@ -65,7 +65,7 @@ public:
         if (timeout_ms < 0) {
             not_empty_.wait(lock, pred);
         } else {
-            if (!not_empty_.wait_for(lock, std::chrono::milliseconds(timeout_ms), pred))
+            if (!not_empty_.wait_for(lock, std::chrono::milliseconds(timeout_ms), pred))//等待200ms内被唤醒
                 return false;
         }
         if (queue_.empty()) return false;

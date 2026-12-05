@@ -12,6 +12,7 @@ extern "C" {
 
 #include "common/BlockingQueue.hpp"
 #include "common/Frame.hpp"
+#include "common/LatencyStats.hpp"
 
 enum class StreamSinkType {
     FixedRtmp,
@@ -45,7 +46,8 @@ private:
     bool open_rtmp();    // 创建AVFormatContext，以flv复用格式打开RTMP连接，详见 .cpp
     void close_rtmp();   // 写trailer、关闭IO、释放AVFormatContext（sps_/pps_保留供重连用）
     void reconnect_loop();  // 断线后阻塞重试直到连上或running_=false，详见 .cpp
-    bool write_packet(const EncodedPacket& ep);  // 把一个H.264包转成AVCC格式写进RTMP流，详见 .cpp
+    bool write_packet(const EncodedPacket& ep, bool& handled, bool& picture);
+    void report_latency();
     // 把SPS/PPS打包成AVCDecoderConfigurationRecord格式塞进extradata，并触发写header
     bool write_extradata(const uint8_t* sps, size_t sps_len,
                          const uint8_t* pps, size_t pps_len);
@@ -67,6 +69,7 @@ private:
     std::vector<uint8_t> sps_;  // 缓存的SPS，重连后免等下一个关键帧，直接复用
     std::vector<uint8_t> pps_;  // 缓存的PPS，同上
     int64_t          pkt_idx_   = 0;  // 兼容旧状态统计；输出 PTS 使用源时间戳
-    int64_t          stream_pts_origin_ms_ = -1;
-    int64_t          last_stream_pts_ms_ = -1;
+    latency::OutputTimeline output_timeline_;
+    latency::FrameLatency latency_;
+    latency::TimePoint stats_t_ = latency::Clock::now();
 };

@@ -8,11 +8,10 @@
 
 struct ModelConfig;
 
-// RKNN 的唯一资源拥有者。P2 将模型、输入 DMA 内存和后处理器都收敛在此对象；
-// P3 会让 NpuInferenceScheduler 的唯一 worker 独占一个该对象。
+// 每个执行器独占 RKNN 上下文和两个输入 DMA 槽位，预处理与推理使用不同槽位。
 class RknnNpuExecutor {
 public:
-    explicit RknnNpuExecutor(const ModelConfig& config);
+    explicit RknnNpuExecutor(const ModelConfig& config, int core_mask = 7);
     ~RknnNpuExecutor();
 
     RknnNpuExecutor(const RknnNpuExecutor&) = delete;
@@ -21,9 +20,14 @@ public:
     bool start(std::string* error = nullptr);
     void stop();
     bool ready() const;
-    NpuInferenceResult execute(const NpuChannelConfig& channel, const Frame& frame);
+    bool prepare(Frame& frame, size_t input_slot);
+    NpuInferenceResult infer(const NpuChannelConfig& channel, const Frame& frame, size_t input_slot,
+                             NpuOutputBuffer& output);
+    std::unique_ptr<NpuOutputBuffer> make_output_buffer() const;
+    NpuInferenceScheduler::Postprocessor make_postprocessor() const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    int core_mask_;
 };

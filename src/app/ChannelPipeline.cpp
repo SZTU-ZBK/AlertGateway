@@ -6,6 +6,7 @@
 
 #include "capture/CaptureThread.hpp"
 #include "capture/PullStreamThread.hpp"
+#include "capture/DecodeThread.hpp"
 
 using json = nlohmann::json;
 
@@ -84,9 +85,10 @@ void validate_model_config(const ModelConfig& model) {
 }  // namespace
 
 ChannelPipeline::ChannelPipeline(std::string channel_id, json config,
+                                 BlockingQueue<MqttMessage>& mqtt_queue,
                                  NpuInferenceSchedulerPtr npu_scheduler)
     : channel_id_(std::move(channel_id)), config_(std::move(config)),
-      npu_scheduler_(std::move(npu_scheduler)) {
+      npu_scheduler_(std::move(npu_scheduler)), mqtt_queue_(mqtt_queue) {
     build();
 }
 
@@ -140,7 +142,9 @@ void ChannelPipeline::build() {
             processing_height = pull_cfg.output_height;
             pull_cfg.fps = source_fps;
             pull_cfg.reconnect_sec = source.value("reconnect_sec", 5);
-            pull_cfg.hardware_decode = source.value("hardware_decode", false);
+            if (!source.value("hardware_decode", true)) {
+                throw std::runtime_error("Config error: pull_stream only supports hardware decoding");
+            }
         } else {
             camera_cfg.channel_id = channel_id_;
             camera_cfg.device = source.at("device").get<std::string>();
@@ -213,46 +217,13 @@ void ChannelPipeline::build() {
     DetectionConfig detection_cfg{};
     detection_cfg.report_interval_sec = detection.at("report_interval_sec").get<int>();
 
-    ImageProcessingConfig image_cfg{};
-    const json image_processing = config_.value("image_processing", json::object());
-    if (image_processing.contains("thumbnail")) {
-        const auto& thumbnail = image_processing.at("thumbnail");
-        image_cfg.thumbnail.enabled = thumbnail.value("enabled", false);
-        image_cfg.thumbnail.width = thumbnail.value("width", 320);
-        image_cfg.thumbnail.height = thumbnail.value("height", 180);
-        image_cfg.thumbnail.on_detection_only = thumbnail.value("on_detection_only", true);
-    }
-    if (image_processing.contains("roi")) {
-        const auto& roi = image_processing.at("roi");
-        image_cfg.roi.enabled = roi.value("enabled", false);
-        image_cfg.roi.filter_outside = roi.value("filter_outside", true);
-        image_cfg.roi.track_dwell_sec = roi.value("track_dwell_sec", 0.0f);
-        for (const auto& item : roi.value("regions", json::array())) {
-            image_cfg.roi.regions.push_back({
-                item.value("id", std::string("roi-") + std::to_string(image_cfg.roi.regions.size())),
-                item.value("x", 0.0f), item.value("y", 0.0f),
-                item.value("w", 1.0f), item.value("h", 1.0f),
-            });
-        }
-    }
-    if (image_processing.contains("tiling")) {
-        const auto& tiling = image_processing.at("tiling");
-        image_cfg.tiling.enabled = tiling.value("enabled", false);
-        image_cfg.tiling.grid_cols = tiling.value("grid_cols", 2);
-        image_cfg.tiling.grid_rows = tiling.value("grid_rows", 1);
-        image_cfg.tiling.overlap_ratio = tiling.value("overlap_ratio", 0.10f);
-        image_cfg.tiling.merge_iou_threshold = tiling.value("merge_iou_threshold", 0.45f);
-    }
-
     const json stream = config_.value("stream", json::object());
     const StreamSinkType sink = parse_sink(stream);
     std::string output_target;
     if (sink == StreamSinkType::FixedRtmp) {
         output_target = stream.value("rtmp_url", std::string{});
-        const std::string expected = std::string(kMultiResultRtmpPrefix) + channel_id_;
-        if (channel_id_ != "single" && output_target != expected) {
-            throw std::runtime_error("Config error: fixed_rtmp must use " + expected);
-        }
+        if (output_target.rfind("rtmp://", 0) != 0 || output_target.size() <= 7)
+            throw std::runtime_error("Config error: invalid RTMP output URL");
     } else if (sink == StreamSinkType::LocalFlv) {
         output_target = stream.value("path", stream.value("rtmp_url", std::string{}));
         if (output_target.empty()) {
@@ -282,44 +253,61 @@ void ChannelPipeline::build() {
     stream_cfg.fps = source_fps;
 
     const auto& mqtt = config_.at("mqtt");
-    MqttConfig mqtt_cfg{};
-    mqtt_cfg.channel_id = channel_id_;
-    mqtt_cfg.broker = mqtt.at("broker").get<std::string>();
-    mqtt_cfg.port = mqtt.at("port").get<int>();
-    mqtt_cfg.topic = mqtt.at("topic").get<std::string>();
-    mqtt_cfg.client_id = mqtt.at("client_id").get<std::string>();
+    const auto mqtt_topic = mqtt.at("topic").get<std::string>();
 
     enc_queue_ = std::make_unique<BlockingQueue<Frame>>(1);
-    infer_queue_ = std::make_unique<BlockingQueue<Frame>>(1);
     stream_queue_ = std::make_unique<BlockingQueue<EncodedPacket>>(2);
-    mqtt_queue_ = std::make_unique<BlockingQueue<std::string>>(16);
-    frame_pool_ = std::make_shared<FrameBufferPool>(4);
+    frame_pool_ = std::make_shared<FrameBufferPool>(4); //视频数据采集时使用的用户态内存池
     shared_dets_ = std::make_unique<SharedDetections>(tracker_config_from(model_cfg));
+    inference_ = std::make_unique<ChannelInference>(model_cfg, detection_cfg,
+                                                   mqtt_queue_, mqtt_topic, *shared_dets_,
+                                                   npu_scheduler_);
+    auto submit_inference = [this](Frame frame) {
+        return inference_->submit(std::move(frame));
+    };
     if (source_type == "pull_stream") {
-        video_source_ = std::make_unique<PullStreamThread>(pull_cfg, *enc_queue_, *infer_queue_, frame_pool_);
+        packet_queue_ = std::make_unique<BlockingQueue<StreamMessage>>(4);
+        puller_ = std::make_unique<PullStreamThread>(pull_cfg, *packet_queue_, source_running_,
+                                                   reconnect_generation_);
+        decoder_ = std::make_unique<DecodeThread>(pull_cfg, *packet_queue_, *enc_queue_, submit_inference,
+                                                source_running_, reconnect_generation_);
     } else {
-        video_source_ = std::make_unique<CaptureThread>(camera_cfg, *enc_queue_, *infer_queue_, frame_pool_);
+        video_source_ = std::make_unique<CaptureThread>(camera_cfg, *enc_queue_, submit_inference, frame_pool_);
     }
-    infer_ = std::make_unique<InferThread>(model_cfg, detection_cfg, image_cfg,
-                                           *infer_queue_, *mqtt_queue_, *shared_dets_,
-                                           npu_scheduler_);
     encoder_ = std::make_unique<EncodeThread>(encode_cfg, *enc_queue_, *stream_queue_, *shared_dets_);
     streamer_ = std::make_unique<StreamThread>(stream_cfg, *stream_queue_);
-    mqtter_ = std::make_unique<MqttThread>(mqtt_cfg, *mqtt_queue_);
 }
 
 void ChannelPipeline::start() {
-    if (stopped_) {
+    if (stopped_ || (packet_queue_ && packet_queue_->is_closed())) {
         throw std::runtime_error("ChannelPipeline cannot be restarted after stop: " + channel_id_);
     }
+    if (source_started_) return;
     try {
         std::cout << "[ChannelPipeline] starting channel=" << channel_id_ << "\n" << std::flush;
-        mqtter_->start();
         streamer_->start();
         encoder_->start();
-        infer_->start();
-        video_source_->start();
+        inference_->start();
+        // 提前记录，确保第二条线程创建失败时，catch 中的 stop 能回收第一条。
         source_started_ = true;
+        if (puller_) {
+            source_running_ = true;
+            auto run_worker = [this](auto* worker, const char* name) {
+                try {
+                    worker->run();
+                } catch (const std::exception& e) {
+                    std::cerr << "[channel=" << channel_id_ << "] [" << name << "] "
+                              << e.what() << '\n';
+                }
+                // 任一 worker 退出，统一取消另一条线程的网络等待或队列等待。
+                source_running_ = false;
+                packet_queue_->close();
+            };
+            decode_thread_ = std::thread(run_worker, decoder_.get(), "Decode");
+            pull_thread_ = std::thread(run_worker, puller_.get(), "Pull");
+        } else {
+            video_source_->start();
+        }
     } catch (...) {
         stop();
         throw;
@@ -328,7 +316,16 @@ void ChannelPipeline::start() {
 
 void ChannelPipeline::stop_source() {
     if (!source_started_) return;
-    video_source_->stop();
+    if (puller_) {
+        source_running_ = false; // FFmpeg interrupt_callback 中断网络 I/O。
+        packet_queue_->close(); // 先唤醒 push/pop，再 join，避免满队列导致死锁。
+        if (pull_thread_.joinable()) pull_thread_.join();
+        if (decode_thread_.joinable()) decode_thread_.join();
+        StreamMessage discarded;
+        while (packet_queue_->pop(discarded, 0)) {}
+    } else {
+        video_source_->stop();
+    }
     source_started_ = false;
 }
 
@@ -337,12 +334,9 @@ void ChannelPipeline::stop() {
     stop_source();
     stopped_ = true;
     if (enc_queue_) enc_queue_->close();
-    if (infer_queue_) infer_queue_->close();
     if (encoder_) encoder_->stop();
-    if (infer_) infer_->stop();
+    if (inference_) inference_->stop();
     if (stream_queue_) stream_queue_->close();
     if (streamer_) streamer_->stop();
-    if (mqtt_queue_) mqtt_queue_->close();
-    if (mqtter_) mqtter_->stop();
     std::cout << "[ChannelPipeline] stopped channel=" << channel_id_ << "\n" << std::flush;
 }

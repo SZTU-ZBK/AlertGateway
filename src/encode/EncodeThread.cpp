@@ -9,27 +9,11 @@
 #include <vector>
 #include <deque>
 #include <chrono>
+#include <sstream>
+#include "common/LatencyStats.hpp"
 #include "mpp_meta.h"
 #include "im2d.h"
 #include "rga.h"
-
-static bool rga_yuyv_to_nv12(const uint8_t* src, uint8_t* dst, int w, int h) {
-    rga_buffer_t src_buf = wrapbuffer_virtualaddr(
-        const_cast<uint8_t*>(src), w, h, RK_FORMAT_YUYV_422);
-    rga_buffer_t dst_buf = wrapbuffer_virtualaddr(dst, w, h, RK_FORMAT_YCbCr_420_SP);
-    rga_buffer_t pat_buf{};
-
-    im_rect srect{0, 0, w, h};
-    im_rect drect{0, 0, w, h};
-    im_rect prect{0, 0, 0, 0};
-
-    IM_STATUS ret = improcess(src_buf, dst_buf, pat_buf, srect, drect, prect, 0);
-    if (ret <= 0) {
-        return false;
-    }
-    return true;
-}
-
 static std::string get_display_label(const std::string& label) {
     if (label == "cell phone") return "手机";
     if (label == "cup") return "杯子";
@@ -40,7 +24,7 @@ static std::string get_display_label(const std::string& label) {
     return label;
 }
 
-// 只保存引用/配置，不做MPP初始化——跟 InferThread 一样，真正的初始化推迟到 start()，
+// 只保存引用/配置，不做MPP初始化——跟 ChannelInference 一样，真正的初始化推迟到 start()，
 // 失败统一在 start() 里抛异常处理。
 EncodeThread::EncodeThread(const EncodeConfig& cfg,
                            BlockingQueue<Frame>& in_queue,
@@ -60,7 +44,7 @@ void EncodeThread::start() {
 }
 
 // 置 running_=false 让 run() 循环下一次检查时自行退出，join 等待线程真正结束，
-// 再释放MPP资源——顺序很重要：线程没退出前不能销毁 ctx_/buf_group_。
+// 再释放MPP资源——顺序很重要：线程没退出前不能销毁 ctx_。
 void EncodeThread::stop() {
     running_ = false;
     if (thread_.joinable()) thread_.join();
@@ -77,6 +61,15 @@ bool EncodeThread::init_mpp() {
         std::cerr << "mpp_create failed: " << ret << "\n";
         return false;
     }
+    // 在初始化前显式选择阻塞输入：当前 SDK 的 put_frame 等待输入任务归还。
+    MppPollType input_timeout = MPP_POLL_BLOCK;
+    ret = mpi_->control(ctx_, MPP_SET_INPUT_TIMEOUT, &input_timeout);
+    if (ret != MPP_OK) {
+        std::cerr << "MPP_SET_INPUT_TIMEOUT failed: " << ret << "\n";
+        deinit_mpp();
+        return false;
+    }
+
     ret = mpp_init(ctx_, MPP_CTX_ENC, MPP_VIDEO_CodingAVC);
     if (ret != MPP_OK) {
         std::cerr << "mpp_init encoder failed: " << ret << "\n";
@@ -106,7 +99,7 @@ bool EncodeThread::init_mpp() {
     cfg_ok = set_s32("prep:height",       cfg_.height) && cfg_ok;
     cfg_ok = set_s32("prep:hor_stride",   cfg_.width) && cfg_ok;
     cfg_ok = set_s32("prep:ver_stride",   cfg_.height) && cfg_ok;
-    cfg_ok = set_s32("prep:format",       MPP_FMT_YUV420SP) && cfg_ok;  // NV12，跟 yuyv_to_nv12 输出的格式对应
+    cfg_ok = set_s32("prep:format",       MPP_FMT_YUV420SP) && cfg_ok;  // 上游统一提供 NV12
 
     cfg_ok = set_s32("codec:type",        MPP_VIDEO_CodingAVC) && cfg_ok;
     cfg_ok = set_s32("h264:profile",      77) && cfg_ok;  // Main profile — wide player support
@@ -138,47 +131,51 @@ bool EncodeThread::init_mpp() {
         return false;
     }
 
-    // DRM buffer group：硬件能直接DMA访问的物理内存池，run()里每帧从这里取一块，
-    // memcpy进NV12数据后交给编码器（这次memcpy是否能省掉是潜在优化方向，待确认）
-    ret = mpp_buffer_group_get_internal(&buf_group_, MPP_BUFFER_TYPE_DRM);
-    if (ret != MPP_OK || !buf_group_) {
-        std::cerr << "mpp_buffer_group_get_internal(DRM) failed: "
-                  << ret << "\n";
+    ret = mpp_buffer_group_get_internal(&drawing_buffer_group_, MPP_BUFFER_TYPE_DRM);
+    if (ret != MPP_OK) {
+        std::cerr << "[Encode] drawing buffer group init failed: " << ret << "\n";
         deinit_mpp();
         return false;
     }
     return true;
 }
 
-// 按创建的反顺序释放：先还DRM buffer group，再销毁ctx_（mpi_随ctx_一起失效，置空即可）。
+// 先销毁编码上下文，再释放绘制 buffer 池。
 void EncodeThread::deinit_mpp() {
-    if (buf_group_) { mpp_buffer_group_put(buf_group_); buf_group_ = nullptr; }
     if (ctx_)       { mpp_destroy(ctx_); ctx_ = nullptr; mpi_ = nullptr; }
+    if (drawing_buffer_group_) {
+        mpp_buffer_group_put(drawing_buffer_group_);
+        drawing_buffer_group_ = nullptr;
+    }
 }
 
-// YUYV422 → NV12(YUV420SP) 直转，不经过RGB中间格式（纯CPU指针运算，没用RGA硬件，
-// 这是个潜在优化点）。YUYV每2个像素打包成 [Y0 U Y1 V]，NV12是Y平面+UV平面分离存储。
-// Y平面：逐像素直接取，每隔一个字节就是一个Y值。
-// UV平面：YUV420SP是4:2:0，水平已经在YUYV里2像素共享一组UV，这里再只取偶数行
-//        （(row&1)==0）实现垂直方向的2倍下采样，凑成4:2:0的UV平面布局。
-void EncodeThread::yuyv_to_nv12(const uint8_t* yuyv, uint8_t* nv12, int w, int h) {
-    uint8_t* y_plane  = nv12;
-    uint8_t* uv_plane = nv12 + w * h;
-
-    for (int row = 0; row < h; row++) {
-        const uint8_t* src  = yuyv  + row * w * 2;
-        uint8_t*       dy   = y_plane + row * w;
-        for (int i = 0; i < w; i++)
-            dy[i] = src[i * 2];  // every other byte is Y
-
-        if ((row & 1) == 0) {
-            uint8_t* duv = uv_plane + (row >> 1) * w;
-            for (int i = 0; i < w; i += 2) {
-                duv[i]     = src[i * 2 + 1];  // U
-                duv[i + 1] = src[i * 2 + 3];  // V
-            }
-        }
+std::shared_ptr<MppBufferHolder> EncodeThread::copy_for_drawing(const Frame& frame) {
+    auto output = std::make_shared<MppBufferHolder>(nullptr);
+    const size_t bytes = static_cast<size_t>(frame.width) * frame.height * 3 / 2;
+    const MPP_RET ret = mpp_buffer_get(drawing_buffer_group_, &output->buffer, bytes);
+    if (ret != MPP_OK || !output->buffer) {
+        std::cerr << "[Encode] drawing buffer allocation failed: " << ret << "\n";
+        return nullptr;
     }
+    const int dst_fd = mpp_buffer_get_fd(output->buffer);
+    if (dst_fd < 0) {
+        std::cerr << "[Encode] drawing buffer has no DMA fd\n";
+        return nullptr;
+    }
+    auto src = wrapbuffer_fd(frame.buffer_fd(), frame.width, frame.height,
+                             RK_FORMAT_YCbCr_420_SP,
+                             frame.dma_stride > 0 ? frame.dma_stride : frame.width,
+                             frame.height);
+    auto dst = wrapbuffer_fd(dst_fd, frame.width, frame.height,
+                             RK_FORMAT_YCbCr_420_SP, frame.width, frame.height);
+    // 同步复制完成后，CPU 才能绘制副本；共享源图像始终只读。
+    if (imconfig(IM_CONFIG_SCHEDULER_CORE, IM_SCHEDULER_RGA3_CORE0 | IM_SCHEDULER_RGA3_CORE1) != IM_STATUS_SUCCESS) return nullptr;
+    const IM_STATUS result = imcopy(src, dst, 1);
+    if (result != IM_STATUS_SUCCESS) {
+        std::cerr << "[Encode] RGA copy failed: " << imStrError(result) << "\n";
+        return nullptr;
+    }
+    return output;
 }
 
 // 在NV12上手写画线/画框，没有用OpenCV等图形库——直接操作Y/UV两个平面的字节。
@@ -485,123 +482,97 @@ void EncodeThread::draw_detection_label_nv12(uint8_t* nv12, int w, int h,
 // 编码线程主循环，start() 起的线程跑的就是这个函数，running_ 为 false 时退出。
 // 每轮流程：
 //   1) 从 in_queue_ 阻塞取一帧（200ms超时，超时则continue重新检查running_）。
-//      跟 InferThread 不同，这里不排空积压帧——enc_queue 容量只有1，本身就形成背压，
+//      跟 ChannelInference 不同，这里不排空积压帧——enc_queue 容量只有1，本身就形成背压，
 //      没有"攒帧"的空间，按顺序逐帧编码才能保证视频流畅不丢帧。
-//   2) YUYV422→NV12 直转（RGA硬件优先，失败回退CPU）。
-//   3) 叠框：从 shared_dets_ 读最新一次推理结果（可能是上一帧甚至更早的，不强求对齐），
-//      直接在NV12像素上画绿框。
-//   4) 喂给MPP硬编码器：从DRM buffer group取一块物理内存，RGA直接写入（省掉memcpy），
-//      包装成MppFrame调 encode_put_frame()；PTS沿用源视频媒体时间戳
-//      （假设严格匀速出帧，没有用实际墙钟时间戳）。
+//   2) 校验上游的紧凑 NV12 DMA buffer，共享源图像只读。
+//   3) 有检测框时通过 RGA 创建独立副本，在 CPU 同步访问区间内绘制。
+//   4) 将源图或绘制副本关联到 MppFrame，提交 MPP 编码；保留源媒体时间戳。
 //   5) 取编码结果：encode_put_frame/encode_get_packet 是异步关系，硬件内部有流水线
 //      缓冲，一次put不一定对应一次get，要用while循环把当前能取的包全部取干净，
 //      否则会有包积压、时间戳错位的问题。每个包附带is_keyframe标记（从MppMeta读
 //      KEY_OUTPUT_INTRA），方便下游StreamThread/RTMP判断关键帧。
 void EncodeThread::run() {
     const int w = cfg_.width, h = cfg_.height;
-    const size_t frame_size = static_cast<size_t>(w * h * 3 / 2);  // NV12: w*h(Y) + w*h/2(UV)
-    std::vector<uint8_t> nv12_buf(frame_size);
-    int rga_fail_count = 0;
 
     // 绿色在BT.601 YCbCr下对应：Y=145, Cb=54, Cr=34
     constexpr uint8_t BOX_Y = 145, BOX_U = 54, BOX_V = 34;
 
-    uint64_t input_frames = 0;
-    uint64_t encoded_packets = 0;
-    uint64_t encoded_bytes = 0;
-    uint64_t out_dropped = 0;
-    uint64_t put_failures = 0;
-    uint64_t processing_us = 0;
+    struct PendingEncode {
+        int64_t media_pts;
+        latency::FrameTrace trace;
+        uint32_t next_part = 0;
+    };
+    // 媒体 PTS 还原信息保留到 EOI（最多 256 帧）；计时过期不能导致正常输出被丢弃。
+    latency::PendingFrames<PendingEncode, false> encode_pending;
     std::deque<Frame> alignment_frames;
-    auto stats_t = std::chrono::steady_clock::now();
 
     while (running_) {
         Frame frame;
         if (!in_queue_.pop(frame, 200)) continue;
         alignment_frames.push_back(std::move(frame));
-        if (alignment_frames.size() <= static_cast<size_t>(std::max(0, cfg_.detection_alignment_delay_frames))) continue;
+        // if (alignment_frames.size() <= static_cast<size_t>(std::max(0, cfg_.detection_alignment_delay_frames))) continue;
         frame = std::move(alignment_frames.front());
         alignment_frames.pop_front();
         if (frame.empty()) continue;
-        const auto frame_t = std::chrono::steady_clock::now();
-        ++input_frames;
 
-        // 硬解码路径已经提供可导入的 MPP DRM buffer；普通采集/兼容路径才在这里申请编码 buffer。
-        MppBuffer frame_buf = nullptr;
-        bool owns_frame_buffer = false;
-        MPP_RET ret = MPP_OK;
-        if (frame.buffer_fd() >= 0 && frame.pixel_format == PixelFormat::NV12) {
-            frame_buf = frame.dma_buffer->buffer;
-        } else {
-            ret = mpp_buffer_get(buf_group_, &frame_buf, frame_size);
-            owns_frame_buffer = true;
-            if (ret != MPP_OK || !frame_buf) {
-                std::cerr << "[Encode] mpp_buffer_get failed: " << ret << "\n";
-                continue;
-            }
-        }
-        uint8_t* drm_ptr = static_cast<uint8_t*>(mpp_buffer_get_ptr(frame_buf));
-        if (!drm_ptr) {
-            std::cerr << "[Encode] mpp_buffer_get_ptr returned null\n";
-            if (owns_frame_buffer) mpp_buffer_put(frame_buf);
+        // 上游负责提供与编码配置匹配的紧凑 NV12 DMA buffer。
+        if (frame.buffer_fd() < 0 || frame.pixel_format != PixelFormat::NV12 ||
+            frame.width != w || frame.height != h ||
+            (frame.dma_stride != 0 && frame.dma_stride != w)) {
+            std::cerr << "[Encode] expected packed NV12 DMA buffer matching encoder dimensions\n";
             continue;
         }
-
-        if (frame.buffer_fd() >= 0 && frame.pixel_format == PixelFormat::NV12) {
-            // 拉流硬解码/RGA 已经生成了 MPP DRM buffer，直接交给编码器，避免
-            // DMA-BUF -> CPU vector -> 编码 DRM buffer 的往返拷贝。
-            frame_buf = frame.dma_buffer->buffer;
-            drm_ptr = static_cast<uint8_t*>(mpp_buffer_get_ptr(frame_buf));
-            if (!drm_ptr) {
-                std::cerr << "[Encode] decoded DMA buffer has no CPU mapping\n";
-                continue;
-            }
-        } else if (frame.pixel_format == PixelFormat::NV12) {
-            // 输入已经是 NV12，直接拷贝到 MPP 的 DRM 缓冲区，完全避免格式转换
-            memcpy(drm_ptr, frame.raw_data.data(), frame_size);
-        } else {
-            // YUYV → NV12：RGA 直接写入 DRM buffer，失败时回退 CPU + memcpy 兜底
-            bool rga_ok = rga_yuyv_to_nv12(frame.raw_data.data(), drm_ptr, w, h);
-            if (!rga_ok) {
-                yuyv_to_nv12(frame.raw_data.data(), nv12_buf.data(), w, h);
-                memcpy(drm_ptr, nv12_buf.data(), frame_size);
-                if (++rga_fail_count % 30 == 1) {
-                    std::cerr << "[Encode] RGA yuyv_to_nv12 failed, using CPU fallback ("
-                              << rga_fail_count << " times)\n" << std::flush;
-                }
-            }
-        }
-
-
-        // 当前帧先完整写入 DRM buffer，再叠加与其 PTS 对齐的检测结果。
+        // 无检测框时直接编码只读源图；需要绘制时才创建独立副本。
         const auto display = shared_dets_.get_for_pts(frame.pts_ms);
         audit_render_overlaps(display, frame);
-        const int detection_box_thickness = (w >= 3840 && h >= 2160) ? 6 : 2;
-        for (const auto& det : display.detections) {
-            draw_rect_nv12(drm_ptr, w, h,
-                           static_cast<int>(det.x1), static_cast<int>(det.y1),
-                           static_cast<int>(det.x2), static_cast<int>(det.y2),
-                           detection_box_thickness, BOX_Y, BOX_U, BOX_V);
+        MppBuffer frame_buf = frame.dma_buffer->buffer;
+        std::shared_ptr<MppBufferHolder> drawing_buffer;
+        if (!display.detections.empty()) {
+            drawing_buffer = copy_for_drawing(frame);
+            if (!drawing_buffer) continue;
+            frame_buf = drawing_buffer->buffer;
+            auto* drm_ptr = static_cast<uint8_t*>(mpp_buffer_get_ptr(frame_buf));
+            if (!drm_ptr) {
+                std::cerr << "[Encode] drawing buffer has no CPU mapping\n";
+                continue;
+            }
+            const MPP_RET sync_ret = mpp_buffer_sync_begin(frame_buf);
+            if (sync_ret != MPP_OK) {
+                std::cerr << "[Encode] drawing buffer sync begin failed: " << sync_ret << "\n";
+                continue;
+            }
+            const int detection_box_thickness = (w >= 3840 && h >= 2160) ? 6 : 2;
+            for (const auto& det : display.detections) {
+                draw_rect_nv12(drm_ptr, w, h,
+                               static_cast<int>(det.x1), static_cast<int>(det.y1),
+                               static_cast<int>(det.x2), static_cast<int>(det.y2),
+                               detection_box_thickness, BOX_Y, BOX_U, BOX_V);
 
-            if (cfg_.draw_detection_labels) {
-                int confidence_pct = static_cast<int>(det.score * 100.0f);
-                if (confidence_pct < 0) confidence_pct = 0;
-                if (confidence_pct > 100) confidence_pct = 100;
-                std::string label_str =
-                    get_display_label(det.label) + " " + std::to_string(confidence_pct) + "%";
+                if (cfg_.draw_detection_labels) {
+                    int confidence_pct = static_cast<int>(det.score * 100.0f);
+                    if (confidence_pct < 0) confidence_pct = 0;
+                    if (confidence_pct > 100) confidence_pct = 100;
+                    std::string label_str =
+                        get_display_label(det.label) + " " + std::to_string(confidence_pct) + "%";
 
-                draw_detection_label_nv12(drm_ptr, w, h,
-                                          static_cast<int>(det.x1), static_cast<int>(det.y1),
-                                          static_cast<int>(det.x2), static_cast<int>(det.y2),
-                                          label_str);
+                    draw_detection_label_nv12(drm_ptr, w, h,
+                                              static_cast<int>(det.x1), static_cast<int>(det.y1),
+                                              static_cast<int>(det.x2), static_cast<int>(det.y2),
+                                              label_str);
+                }
+            }
+
+            const MPP_RET sync_end_ret = mpp_buffer_sync_end(frame_buf);
+            if (sync_end_ret != MPP_OK) {
+                std::cerr << "[Encode] drawing buffer sync end failed: " << sync_end_ret << "\n";
+                continue;
             }
         }
 
         MppFrame mpp_frame = nullptr;
-        ret = mpp_frame_init(&mpp_frame);
+        MPP_RET ret = mpp_frame_init(&mpp_frame);
         if (ret != MPP_OK || !mpp_frame) {
             std::cerr << "[Encode] mpp_frame_init failed: " << ret << "\n";
-            if (owns_frame_buffer) mpp_buffer_put(frame_buf);
             continue;
         }
         mpp_frame_set_width(mpp_frame,      w);
@@ -609,32 +580,45 @@ void EncodeThread::run() {
         mpp_frame_set_hor_stride(mpp_frame, w);
         mpp_frame_set_ver_stride(mpp_frame, h);
         mpp_frame_set_fmt(mpp_frame,        MPP_FMT_YUV420SP);
-        // Preserve the source-side monotonic timestamp. If upstream decode or
-        // resize falls below the configured FPS, the output timeline must
-        // reflect the real frame spacing instead of pretending every frame
-        // arrived at a fixed 30 FPS cadence.
-        mpp_frame_set_pts(mpp_frame,        frame.pts_ms); //展示时间
-        mpp_frame_set_buffer(mpp_frame,     frame_buf);
+        // MPP PTS 仅携带唯一关联编号；输出时恢复媒体 PTS，避免输入重连后的重复 PTS 串帧。
+        const int64_t token = ++frame_idx_;
+        mpp_frame_set_pts(mpp_frame, token);
+        mpp_frame_set_buffer(mpp_frame,     frame_buf); // MppFrame 增持一份 buffer 引用
         mpp_frame_set_eos(mpp_frame,        0);
 
         // 把这一帧真正"喂"给硬件编码器
+        const auto submitted_at = latency::Clock::now();
         ret = mpi_->encode_put_frame(ctx_, mpp_frame);
         // 销毁 MppFrame 这个"描述符"对象
-        mpp_frame_deinit(&mpp_frame);
-        if (owns_frame_buffer) mpp_buffer_put(frame_buf);
+        mpp_frame_deinit(&mpp_frame); // 释放描述符引用，源 Frame 或 drawing_buffer 仍持有 buffer
         if (ret != MPP_OK) {
             std::cerr << "[Encode] encode_put_frame failed: " << ret << "\n";
-            ++put_failures;
             continue;
         }
-        frame_idx_++;
+        encode_pending.add(token, {frame.pts_ms, frame.trace, 0}, submitted_at);
 
         // 编码器内部有流水线缓冲，一次put不一定对应一次get，循环取干净避免包积压
         MppPacket packet = nullptr;
-        while (mpi_->encode_get_packet(ctx_, &packet) == MPP_OK && packet) {
+        for (;;) {
+            const MPP_RET get_ret = mpi_->encode_get_packet(ctx_, &packet);
+            const auto received_at = latency::Clock::now();
+            if (get_ret != MPP_OK || !packet) break;
             EncodedPacket ep;
-            ep.pts = mpp_packet_get_pts(packet);
-            ep.dts = mpp_packet_get_dts(packet);
+            const int64_t output_token = mpp_packet_get_pts(packet);
+            auto* pending = encode_pending.find(output_token, received_at);
+            if (!pending) {
+                std::cerr << "[Encode] unmatched output token: " << output_token << "\n";
+                mpp_packet_deinit(&packet);
+                continue;
+            }
+            ep.frame_token = output_token;
+            if (received_at - pending->trace.input_ready >= std::chrono::seconds(10))
+                pending->trace = {}; // 仅淘汰计时样本，保留媒体时间戳和分片序号。
+            ep.pts = ep.dts = pending->media_pts; // 当前推流路径的 DTS 与媒体 PTS 相同。
+            ep.part_index = pending->next_part++;
+            ep.last_part = !mpp_packet_is_partition(packet) || mpp_packet_is_eoi(packet);
+            if (ep.part_index == 0 && mpp_packet_is_partition(packet) && !mpp_packet_is_soi(packet))
+                pending->trace.valid = false;
 
             // 从包的meta里读是否关键帧（I帧），下游推流/解码要靠这个标记定位GOP边界
             MppMeta meta = mpp_packet_get_meta(packet);
@@ -650,43 +634,22 @@ void EncodeThread::run() {
             size_t len  = mpp_packet_get_length(packet);
             if (!data || len == 0) {
                 std::cerr << "[Encode] empty encoded packet\n";
+                pending->trace.valid = false;
+                if (ep.last_part) encode_pending.erase(output_token);
                 mpp_packet_deinit(&packet);
                 packet = nullptr;
                 continue;
             }
-            ep.data.assign(static_cast<uint8_t*>(data),
-                           static_cast<uint8_t*>(data) + len);
-            ++encoded_packets;
-            encoded_bytes += len;
+            ep.data.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + len);
             mpp_packet_deinit(&packet);
-            if (!out_queue_.push(std::move(ep), 0)) ++out_dropped;
+            const auto ready = latency::Clock::now();
+            if (ep.part_index == 0) pending->trace.stream_begin = ready;
+            if (ep.last_part) pending->trace.encode_end = ready;
+            ep.trace = pending->trace;
+            const bool last_part = ep.last_part;
+            if (!out_queue_.push(std::move(ep), 0)) pending->trace.valid = false;
+            if (last_part) encode_pending.erase(output_token);
             packet = nullptr;
-        }
-
-        processing_us += static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - frame_t).count());
-        auto now = std::chrono::steady_clock::now();
-        const double elapsed = std::chrono::duration<double>(now - stats_t).count();
-        if (elapsed >= 10.0) {
-            const double avg_ms = input_frames == 0 ? 0.0
-                : (processing_us / 1000.0) / static_cast<double>(input_frames);
-            std::cerr << "[EncodeStats] channel=" << cfg_.channel_id
-                      << " input_fps=" << (input_frames / elapsed)
-                      << " packet_fps=" << (encoded_packets / elapsed)
-                      << " bitrate_kbps=" << (encoded_bytes * 8.0 / elapsed / 1000.0)
-                      << " avg_process_ms=" << avg_ms
-                      << " put_fail=" << put_failures
-                      << " out_drop=" << out_dropped
-                      << " queue=" << out_queue_.size()
-                      << " frame_id=" << frame.frame_id
-                      << " det_frame_id=" << display.detection_frame_id
-                      << " pts_delta_ms=" << display.pts_delta_ms
-                      << " active_tracks=" << display.active_tracks
-                      << "\n" << std::flush;
-            input_frames = encoded_packets = encoded_bytes = out_dropped = put_failures = 0;
-            processing_us = 0;
-            stats_t = now;
         }
     }
 }

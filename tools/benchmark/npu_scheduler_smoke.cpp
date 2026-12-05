@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+extern "C" MPP_RET mpp_buffer_put_with_caller(MppBuffer, const char*) { std::abort(); }
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -46,16 +48,20 @@ const NpuChannelStats& stats_for(const NpuSchedulerStats& stats, const std::stri
     return *it;
 }
 
-void verify_latest_frame_mailbox() {
-    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 1000, 10});
+void verify_bounded_inference_queue(int capacity) {
+    NpuSchedulerConfig config;
+    config.max_frame_age_ms = 1000;
+    config.inference_queue_capacity = capacity;
+    NpuInferenceScheduler scheduler(config);
     std::mutex mutex;
+    std::condition_variable cv;
+    bool release_first = false;
     std::vector<uint64_t> executed;
     scheduler.set_executor([&](const NpuChannelConfig&, const Frame& input) {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            executed.push_back(input.frame_id);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        std::unique_lock<std::mutex> lock(mutex);
+        executed.push_back(input.frame_id);
+        if (input.frame_id == 1)
+            assert(cv.wait_for(lock, std::chrono::seconds(2), [&] { return release_first; }));
         return NpuInferenceResult{};
     });
     scheduler.register_channel({"one", 1000, 1});
@@ -65,22 +71,32 @@ void verify_latest_frame_mailbox() {
         std::lock_guard<std::mutex> lock(mutex);
         return !executed.empty();
     }));
-    for (uint64_t id = 2; id <= 100; ++id) assert(scheduler.submit("one", frame(id)));
-    assert(wait_for([&] {
+    auto storage = std::make_shared<std::vector<uint8_t>>(16);
+    std::weak_ptr<std::vector<uint8_t>> dropped_storage = storage;
+    Frame oldest = frame(2);
+    oldest.raw_data = SharedByteBuffer(std::move(storage));
+    assert(scheduler.submit("one", std::move(oldest)));
+    for (uint64_t id = 3; id <= 100; ++id) assert(scheduler.submit("one", frame(id)));
+    assert(dropped_storage.expired()); // 淘汰旧帧时释放其图像引用。
+    assert(stats_for(scheduler.stats(), "one").mailbox_replaced == static_cast<uint64_t>(99 - capacity));
+    {
         std::lock_guard<std::mutex> lock(mutex);
-        return executed.size() >= 2;
+        release_first = true;
+    }
+    cv.notify_one();
+    assert(wait_for([&] {
+        return scheduler.stats().completed == static_cast<uint64_t>(capacity + 1);
     }));
     scheduler.stop();
 
     std::lock_guard<std::mutex> lock(mutex);
-    assert(executed.front() == 1);
-    assert(executed.back() == 100);
-    const auto snapshot = scheduler.stats();
-    assert(stats_for(snapshot, "one").mailbox_replaced >= 98);
+    std::vector<uint64_t> expected{1};
+    for (uint64_t id = 101 - capacity; id <= 100; ++id) expected.push_back(id);
+    assert(executed == expected); // 在途帧不占容量，剩余最新 capacity 帧按 FIFO 执行。
 }
 
 void verify_round_robin() {
-    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 1000, 10});
+    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 10});
     std::mutex mutex;
     std::vector<std::string> executed;
     scheduler.set_executor([&](const NpuChannelConfig& channel, const Frame&) {
@@ -102,7 +118,7 @@ void verify_round_robin() {
 }
 
 void verify_rate_limit_and_stale_drop() {
-    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 7, 1000, 10});
+    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 10});
     std::mutex mutex;
     std::vector<Clock::time_point> dispatched_at;
     scheduler.set_executor([&](const NpuChannelConfig&, const Frame&) {
@@ -112,8 +128,9 @@ void verify_rate_limit_and_stale_drop() {
     });
     scheduler.register_channel({"one", 7, 1});
     scheduler.start();
-    assert(scheduler.submit("one", frame(1, now_ms() - 2000)));
-    assert(wait_for([&] { return scheduler.stats().stale_dropped == 1; }));
+    for (int i = 0; i < 3; ++i)
+        assert(scheduler.submit("one", frame(1, now_ms() - 2000)));
+    assert(wait_for([&] { return scheduler.stats().stale_dropped == 3; }));
     {
         std::lock_guard<std::mutex> lock(mutex);
         assert(dispatched_at.empty());
@@ -138,7 +155,7 @@ void verify_rate_limit_and_stale_drop() {
 }
 
 void verify_stop_discards_pending_without_callback() {
-    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 1000, 10});
+    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 10});
     std::mutex mutex;
     int executor_calls = 0;
     int completion_calls = 0;
@@ -160,7 +177,7 @@ void verify_stop_discards_pending_without_callback() {
         std::lock_guard<std::mutex> lock(mutex);
         return executor_calls == 1;
     }));
-    assert(scheduler.submit("one", frame(2)));
+    for (uint64_t id = 2; id <= 4; ++id) assert(scheduler.submit("one", frame(id)));
     scheduler.stop();
 
     std::lock_guard<std::mutex> lock(mutex);
@@ -169,7 +186,7 @@ void verify_stop_discards_pending_without_callback() {
 }
 
 void verify_unregister_waits_for_callback() {
-    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 1000, 10});
+    NpuInferenceScheduler scheduler({false, "global_serial", "0_1_2", 1000, 10});
     std::mutex mutex;
     bool callback_started = false;
     scheduler.set_executor([](const NpuChannelConfig&, const Frame&) { return NpuInferenceResult{}; });
@@ -196,7 +213,8 @@ void verify_unregister_waits_for_callback() {
 }  // namespace
 
 int main() {
-    verify_latest_frame_mailbox();
+    verify_bounded_inference_queue(1);
+    verify_bounded_inference_queue(3);
     verify_round_robin();
     verify_rate_limit_and_stale_drop();
     verify_stop_discards_pending_without_callback();

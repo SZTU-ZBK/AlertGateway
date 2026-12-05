@@ -1,8 +1,8 @@
 #pragma once
 
-// 视频源抽象接口，由 CaptureThread（V4L2）和 PullStreamThread（RTMP/RTSP 拉流）共同实现。
-// main.cpp 根据 source.type 配置项实例化对应实现；其余模块（InferThread、EncodeThread）
-// 不感知具体来源，只消费 BlockingQueue<Frame>。
+// 完整图像采集接口，目前由 CaptureThread（V4L2）实现。
+// RTMP/RTSP 路径由 ChannelPipeline 分别管理拉流、解码 worker。
+// 下游仍通过帧提交回调和编码队列接收数据，不感知来源。
 class IVideoSource {
 public:
     virtual ~IVideoSource() = default;

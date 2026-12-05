@@ -21,6 +21,7 @@ extern "C" {
 #include "app/ChannelPipeline.hpp"
 #include "infer/NpuInferenceScheduler.hpp"
 #include "infer/RknnNpuExecutor.hpp"
+#include "mqtt/MqttThread.hpp"
 
 using json = nlohmann::json;
 
@@ -123,14 +124,7 @@ void validate_output_topology(const std::vector<NormalizedChannel>& channels, bo
         const std::string sink = stream.value("sink", std::string("fixed_rtmp"));
         if (sink == "fixed_rtmp") {
             const std::string target = stream.value("rtmp_url", std::string{});
-            const std::string expected = std::string(kResultRtmpPrefix) + channel.id;
-            if (multi_channel_mode && target != expected) {
-                throw std::runtime_error(
-                    "Config error: channel " + channel.id +
-                    " fixed_rtmp must use " + expected);
-            }
-            if (!multi_channel_mode &&
-                (target.rfind("rtmp://", 0) != 0 || target.size() <= 7)) {
+            if (target.rfind("rtmp://", 0) != 0 || target.size() <= 7) {
                 throw std::runtime_error("Config error: fixed_rtmp requires stream.rtmp_url");
             }
             if (!result_urls.insert(target).second) {
@@ -147,6 +141,25 @@ void validate_output_topology(const std::vector<NormalizedChannel>& channels, bo
     }
 }
 
+MqttConfig parse_shared_mqtt_config(const json& root_config,
+                                    const std::vector<NormalizedChannel>& channels) {
+    const auto& mqtt = root_config.at("mqtt");
+    MqttConfig config;
+    config.broker = mqtt.at("broker").get<std::string>();
+    config.port = mqtt.at("port").get<int>();
+    config.client_id = mqtt.contains("client_id")
+        ? mqtt.at("client_id").get<std::string>()
+        : channels.front().config.at("mqtt").at("client_id").get<std::string>();
+    for (const auto& channel : channels) {
+        const auto& effective = channel.config.at("mqtt");
+        if (effective.at("broker").get<std::string>() != config.broker ||
+            effective.at("port").get<int>() != config.port) {
+            throw std::runtime_error("Config error: shared MQTT requires the same broker and port for channel " + channel.id);
+        }
+    }
+    return config;
+}
+
 NpuSchedulerConfig parse_npu_scheduler_config(const json& root_config) {
     const json scheduler = root_config.value("npu_scheduler", json::object());
     if (!scheduler.is_object()) {
@@ -156,41 +169,45 @@ NpuSchedulerConfig parse_npu_scheduler_config(const json& root_config) {
     NpuSchedulerConfig config;
     config.enabled = scheduler.value("enabled", false);
     config.mode = scheduler.value("mode", std::string("global_serial"));
+    config.core_ids = scheduler.value("core_ids", std::vector<int>{0, 1, 2});
     config.core_mask = scheduler.value("core_mask", std::string("0_1_2"));
-    config.global_target_fps = scheduler.value("global_target_fps", 0);
     config.max_frame_age_ms = scheduler.value("max_frame_age_ms", 250);
     config.stats_interval_sec = scheduler.value("stats_interval_sec", 10);
+    config.postprocess_workers = scheduler.value("postprocess_workers", 2);
+    config.postprocess_queue_capacity = scheduler.value("postprocess_queue_capacity", 1);
+    config.inference_queue_capacity = scheduler.value("inference_queue_capacity", 3);
     return config;
-}
-
-bool image_processing_enabled(const json& channel_config) {
-    const json image = channel_config.value("image_processing", json::object());
-    const auto enabled = [&image](const char* key) {
-        return image.value(key, json::object()).value("enabled", false);
-    };
-    return enabled("thumbnail") || enabled("roi") || enabled("tiling");
 }
 
 void validate_npu_scheduler_config(const NpuSchedulerConfig& scheduler,
                                    const std::vector<NormalizedChannel>& channels) {
     if (!scheduler.enabled) return;
 
-    if (scheduler.mode != "global_serial") {
-        throw std::runtime_error("Config error: npu_scheduler.mode must be global_serial");
+    if (scheduler.mode != "global_serial" && scheduler.mode != "global_pool") {
+        throw std::runtime_error("Config error: npu_scheduler.mode must be global_serial or global_pool");
+    }
+    if (scheduler.mode == "global_pool" && scheduler.core_ids != std::vector<int>{0, 1, 2}) {
+        throw std::runtime_error("global_pool requires core_ids [0, 1, 2]");
     }
     if (scheduler.core_mask != "0_1_2") {
-        throw std::runtime_error("Config error: npu_scheduler.core_mask must be 0_1_2 in P0");
+        throw std::runtime_error("Config error: npu_scheduler.core_mask must be 0_1_2");
     }
-    if (scheduler.global_target_fps <= 0 || scheduler.max_frame_age_ms < 0 ||
+    if (scheduler.max_frame_age_ms < 0 ||
         scheduler.stats_interval_sec <= 0) {
-        throw std::runtime_error("Config error: invalid npu_scheduler budget, frame age or stats interval");
+        throw std::runtime_error("Config error: invalid npu_scheduler frame age or stats interval");
+    }
+
+    if (scheduler.postprocess_workers <= 0 || scheduler.postprocess_queue_capacity <= 0) {
+        throw std::runtime_error("Config error: postprocess workers and queue capacity must be positive");
+    }
+    if (scheduler.inference_queue_capacity <= 0) {
+        throw std::runtime_error("Config error: inference_queue_capacity must be positive");
     }
 
     std::string model_path;
     std::string output_layout;
     int model_input_width = 640;
     int model_input_height = 640;
-    int requested_fps = 0;
     for (const auto& channel : channels) {
         const json model = channel.config.value("model", json::object());
         const std::string path = model.value("path", std::string{});
@@ -205,11 +222,6 @@ void validate_npu_scheduler_config(const NpuSchedulerConfig& scheduler,
                 "Config error: channel " + channel.id +
                 " requires model.path, target_infer_fps > 0 and npu_weight >= 1 when scheduler is enabled");
         }
-        if (image_processing_enabled(channel.config)) {
-            throw std::runtime_error(
-                "Config error: channel " + channel.id +
-                " must disable thumbnail, ROI and tiling for the first scheduler implementation");
-        }
         if (model_path.empty()) {
             model_path = path;
             output_layout = layout;
@@ -220,11 +232,6 @@ void validate_npu_scheduler_config(const NpuSchedulerConfig& scheduler,
             throw std::runtime_error(
                 "Config error: all scheduler channels must use the same model path, output layout and input contract");
         }
-        requested_fps += target_fps;
-    }
-    if (requested_fps > scheduler.global_target_fps) {
-        throw std::runtime_error(
-            "Config error: sum of model.target_infer_fps exceeds npu_scheduler.global_target_fps");
     }
 }
 
@@ -269,36 +276,67 @@ int main(int argc, char* argv[]) {
         const NpuSchedulerConfig scheduler_config = parse_npu_scheduler_config(root_config);
         validate_npu_scheduler_config(scheduler_config, channels);
 
+        const MqttConfig mqtt_config = parse_shared_mqtt_config(root_config, channels);
+
         std::cout << "[Config] channels=" << channels.size() << "\n";
         FFmpegNetworkGuard ffmpeg_network;
-        std::shared_ptr<RknnNpuExecutor> npu_executor;
+        std::vector<std::shared_ptr<RknnNpuExecutor>> npu_executors;
         NpuInferenceSchedulerPtr npu_scheduler;
         if (scheduler_config.enabled) {
-            npu_executor = std::make_shared<RknnNpuExecutor>(executor_model_config(channels.front()));
-            std::string executor_error;
-            if (!npu_executor->start(&executor_error)) {
-                throw std::runtime_error("NPU executor startup failed: " + executor_error);
+            std::vector<int> masks{7};
+            if (scheduler_config.mode == "global_pool") masks = {1, 2, 4};
+            std::vector<NpuInferenceScheduler::Preprocessor> preprocessors;
+            std::vector<NpuInferenceScheduler::PreparedInferExecutor> callbacks;
+            for (int mask : masks) {
+                auto executor = std::make_shared<RknnNpuExecutor>(executor_model_config(channels.front()), mask);
+                std::string error;
+                if (!executor->start(&error)) throw std::runtime_error("NPU executor startup failed: " + error);
+                npu_executors.push_back(executor);
+                preprocessors.push_back([executor](Frame& frame, size_t input_slot) {
+                    return executor->prepare(frame, input_slot);
+                });
+                callbacks.push_back([executor](const NpuChannelConfig& channel, const Frame& frame, size_t input_slot, NpuOutputBuffer& output) {
+                    return executor->infer(channel, frame, input_slot, output);
+                });
             }
             npu_scheduler = std::make_shared<NpuInferenceScheduler>(scheduler_config);
-            npu_scheduler->set_executor([npu_executor](const NpuChannelConfig& channel, const Frame& frame) {
-                return npu_executor->execute(channel, frame);
-            });
+            std::vector<NpuInferenceScheduler::Postprocessor> postprocessors;
+            for (int i = 0; i < scheduler_config.postprocess_workers; ++i)
+                postprocessors.push_back(npu_executors.front()->make_postprocessor());
+            constexpr size_t output_slot_count = 3 * 2; // RK3588 三核，每核两个输出帧槽。
+            const size_t slots_per_executor = output_slot_count / npu_executors.size();
+            std::vector<NpuInferenceScheduler::OutputBuffers> pools;
+            for (const auto& executor : npu_executors) {
+                auto& pool = pools.emplace_back();
+                for (size_t i = 0; i < slots_per_executor; ++i) pool.push_back(executor->make_output_buffer());
+            }
+            npu_scheduler->set_pipeline(std::move(preprocessors), std::move(callbacks), std::move(postprocessors), std::move(pools));
             npu_scheduler->start();
-            std::cout << "[NpuScheduler] mode=global_serial core_mask=0_1_2 global_target_fps="
-                      << scheduler_config.global_target_fps << "\n";
+            std::cout << "[NpuScheduler] mode=" << scheduler_config.mode
+                      << " workers=" << masks.size()
+                      << " pre_workers=1 input_buffers_per_core=2"
+                      << " infer_capacity_per_channel=" << scheduler_config.inference_queue_capacity
+                      << " post_workers=" << scheduler_config.postprocess_workers
+                      << " post_capacity_per_channel=" << scheduler_config.postprocess_queue_capacity
+                      << " output_buffers=" << output_slot_count << " output_slots_per_executor=" << slots_per_executor
+                      << " cores=" << (scheduler_config.mode == "global_pool" ? "[0],[1],[2]" : "[0,1,2]")
+                      << "\n";
         }
 
+        BlockingQueue<MqttMessage> mqtt_queue(16 * channels.size());
+        MqttThread mqtter(mqtt_config, mqtt_queue);
         std::vector<std::unique_ptr<ChannelPipeline>> pipelines;
         pipelines.reserve(channels.size());
         for (const auto& channel : channels) {
             std::cout << "[Config] channel=" << channel.id << "\n";
-            pipelines.push_back(std::make_unique<ChannelPipeline>(channel.id, channel.config, npu_scheduler));
+            pipelines.push_back(std::make_unique<ChannelPipeline>(channel.id, channel.config, mqtt_queue, npu_scheduler));
         }
 
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
 
         try {
+            mqtter.start();
             for (auto& pipeline : pipelines) {
                 pipeline->start();
             }
@@ -307,7 +345,8 @@ int main(int argc, char* argv[]) {
                 (*it)->stop();
             }
             if (npu_scheduler) npu_scheduler->stop();
-            if (npu_executor) npu_executor->stop();
+            mqtter.stop();
+            for (auto& executor : npu_executors) executor->stop();
             throw;
         }
 
@@ -325,7 +364,8 @@ int main(int argc, char* argv[]) {
             (*it)->stop();
         }
         if (npu_scheduler) npu_scheduler->stop();
-        if (npu_executor) npu_executor->stop();
+        mqtter.stop();
+        for (auto& executor : npu_executors) executor->stop();
         std::cout << "Done.\n";
         return 0;
     } catch (const std::exception& e) {

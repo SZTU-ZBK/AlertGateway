@@ -10,14 +10,12 @@
 #include "rga.h"
 #include "common/BlockingQueue.hpp"
 #include "common/Frame.hpp"
+#include "common/MqttMessage.hpp"
 #include "common/SharedDetections.hpp"
 #include "infer/RockchipYoloPostprocess.hpp"
 #include "infer/YoloPostprocess.hpp"
-#include "infer/ImageProcessing.hpp"
-#include "infer/RoiFilter.hpp"
-#include "infer/TilingTask.hpp"
-#include "infer/ThumbnailTask.hpp"
 #include "infer/NpuInferenceScheduler.hpp"
+#include "common/LatencyStats.hpp"
 
 struct ModelConfig {
     std::string channel_id = "single";
@@ -63,35 +61,34 @@ struct ModelConfig {
 struct DetectionConfig {
     int report_interval_sec = 1;
 };
-class InferThread {
+// 每路推理状态与结果处理；仅非调度模式持有本地队列和工作线程。
+class ChannelInference {
 public:
-    InferThread(const ModelConfig& model_cfg, const DetectionConfig& det_cfg,
-                const ImageProcessingConfig& image_cfg,
-                BlockingQueue<Frame>& in_queue,
-                BlockingQueue<std::string>& mqtt_queue,
+    ChannelInference(const ModelConfig& model_cfg, const DetectionConfig& det_cfg,
+                BlockingQueue<MqttMessage>& mqtt_queue,
+                const std::string& mqtt_topic,
                 SharedDetections& shared_dets,
                 NpuInferenceSchedulerPtr npu_scheduler = nullptr);
-    ~InferThread();
+    ~ChannelInference();
     void start();
     void stop();
+    // 视频输入线程调用；停止视频输入后再调用 stop()。
+    bool submit(Frame frame);
 private:
     void run();
-    void run_scheduled();
     void on_scheduled_result(const NpuInferenceResult& result);
+    void record_timings(double preprocess_ms, double sync_ms, double npu_ms, double post_ms);
     bool load_model();
-    std::vector<Detection> infer_once(const Frame& frame, const TileRect* region = nullptr);
-    std::string summarize(const std::vector<Detection>& dets,
-                          const Thumbnail* thumbnail,
-                          const std::vector<RoiEvent>* events);
+    std::string summarize(const std::vector<Detection>& dets);
     std::string summary_key(const std::vector<Detection>& dets);
 
     ModelConfig cfg_;
     DetectionConfig det_cfg_;
-    ImageProcessingConfig image_cfg_;
-    BlockingQueue<Frame>& in_queue_;
-    BlockingQueue<std::string>& mqtt_queue_;
+    std::unique_ptr<BlockingQueue<Frame>> in_queue_;
+    BlockingQueue<MqttMessage>& mqtt_queue_;
+    std::string mqtt_topic_;
     SharedDetections& shared_dets_;
-    // P0 仅完成依赖注入；P2 会把 RKNN 生命周期迁移到该进程级对象。
+    // 调度模式的模型和工作线程由共享调度器持有。
     NpuInferenceSchedulerPtr npu_scheduler_;
     bool scheduler_registered_ = false;
     std::thread thread_;
@@ -109,4 +106,6 @@ private:
     rknn_tensor_mem* input_mem_ = nullptr;
     std::string last_summary_key_;
     std::chrono::steady_clock::time_point last_report_time_;
+    std::chrono::steady_clock::time_point last_infer_log_time_;
+    latency::Stats prepare_time_, npu_time_, post_time_, total_time_;
 };

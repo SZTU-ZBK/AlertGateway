@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(AlertGateway CXX)
 
+# Default to an optimized build with debug information for perf analysis.
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -18,32 +23,40 @@ include_directories(
     ${TP}/paho/install-arm64/include
 )
 
-# ── Sysroot ───────────────────────────────────────────────────────────────────
-# ── Sysroot ──────────────────────────────────────────────────
-set(ALERTGATEWAY_SYSROOT "${CMAKE_SYSROOT}" CACHE PATH
-    "Target board sysroot")
-
-if(NOT ALERTGATEWAY_SYSROOT)
-    message(FATAL_ERROR "Please configure with an ARM64 toolchain file")
+# Board-specific dependencies can come from a complete SDK sysroot or a local bundle.
+set(ALERTGATEWAY_BOARD_DEPS "${TP}/atk-arm64" CACHE PATH "ARM64 board headers and link libraries")
+if(ALERTGATEWAY_SYSROOT)
+    set(BOARD_DEPS "${ALERTGATEWAY_SYSROOT}/usr")
+else()
+    set(BOARD_DEPS "${ALERTGATEWAY_BOARD_DEPS}")
 endif()
-
-set(SYSROOT "${ALERTGATEWAY_SYSROOT}")
-
-# 优先使用 SDK 中与其动态库配套的 Rockchip 头文件
 include_directories(BEFORE
-    ${SYSROOT}/usr/include/rknn
-    ${SYSROOT}/usr/include/rockchip
-    ${SYSROOT}/usr/include/rga
+    ${BOARD_DEPS}/include/rknn
+    ${BOARD_DEPS}/include/rockchip
+    ${BOARD_DEPS}/include/rga
+    ${BOARD_DEPS}/include
 )
 
-# ── Libraries ────────────────────────────────────────────────
-set(FFMPEG_LIB "${SYSROOT}/usr/lib")
-
-set(MPP_LIB "${SYSROOT}/usr/lib/librockchip_mpp.so")
-set(RGA_LIB "${SYSROOT}/usr/lib/librga.so")
-
-set(RKNN_LIB_PATH "${SYSROOT}/usr/lib/librknnrt.so"
-    CACHE FILEPATH "RKNN runtime library")
+set(FFMPEG_LIB "${BOARD_DEPS}/lib")
+set(FFMPEG_RKMPP "${TP}/atk-arm64/ffmpeg-rkmpp")
+set(FFMPEG_DEPLOY_DIR "${CMAKE_BINARY_DIR}/deploy/lib/ffmpeg-rkmpp")
+if(NOT ALERTGATEWAY_SYSROOT AND BOARD_DEPS STREQUAL "${TP}/atk-arm64"
+   AND IS_DIRECTORY "${FFMPEG_RKMPP}")
+    set(FFMPEG_LIB "${FFMPEG_RKMPP}/lib")
+    set(FFMPEG_RUNTIME_LIBS
+        "${FFMPEG_LIB}/libavcodec.so.58"
+        "${FFMPEG_LIB}/libavformat.so.58"
+        "${FFMPEG_LIB}/libavutil.so.56"
+        "${FFMPEG_LIB}/libswresample.so.3")
+    foreach(lib IN LISTS FFMPEG_RUNTIME_LIBS)
+        if(NOT EXISTS "${lib}")
+            message(FATAL_ERROR "Incomplete RKMPP FFmpeg bundle: ${lib}")
+        endif()
+    endforeach()
+endif()
+set(MPP_LIB "${BOARD_DEPS}/lib/librockchip_mpp.so")
+set(RGA_LIB "${BOARD_DEPS}/lib/librga.so")
+set(RKNN_LIB_PATH "${BOARD_DEPS}/lib/librknnrt.so" CACHE FILEPATH "RKNN runtime library")
 
 # Paho 需要另外准备 ARM64 版本
 set(PAHO_C_LIB
@@ -58,12 +71,10 @@ set(SOURCES
     src/app/ChannelPipeline.cpp
     src/capture/CaptureThread.cpp
     src/capture/PullStreamThread.cpp
-    src/infer/RoiFilter.cpp
-    src/infer/TilingTask.cpp
-    src/infer/ThumbnailTask.cpp
+    src/capture/DecodeThread.cpp
     src/infer/NpuInferenceScheduler.cpp
     src/infer/RknnNpuExecutor.cpp
-    src/infer/InferThread.cpp
+    src/infer/ChannelInference.cpp
     src/infer/RockchipYoloPostprocess.cpp
     src/infer/YoloPostprocess.cpp
     src/encode/EncodeThread.cpp
@@ -72,22 +83,23 @@ set(SOURCES
 )
 
 add_executable(AlertGateway ${SOURCES})
+# Keep frame pointers for perf call-stack sampling in profiling builds.
+target_compile_options(AlertGateway PRIVATE
+    "$<$<AND:$<CONFIG:RelWithDebInfo>,$<CXX_COMPILER_ID:GNU,Clang>>:-fno-omit-frame-pointer>"
+)
+set_target_properties(AlertGateway PROPERTIES SKIP_BUILD_RPATH TRUE)
 
 target_include_directories(AlertGateway PRIVATE ${CMAKE_SOURCE_DIR}/src)
-
-# RKNN: use stub .so for cross-link; real librknnrt.so is deployed on the board.
-if(IS_DIRECTORY "${RKNN_LIB_PATH}")
-    set(RKNN_STUB "${RKNN_LIB_PATH}/librknnrt.so")
-else()
-    set(RKNN_STUB "${RKNN_LIB_PATH}")
+if(FFMPEG_RUNTIME_LIBS)
+    target_include_directories(AlertGateway BEFORE PRIVATE "${FFMPEG_RKMPP}/include")
 endif()
 
-if(NOT EXISTS "${RKNN_STUB}")
-    message(FATAL_ERROR "RKNN stub not found: ${RKNN_STUB}")
+if(NOT EXISTS "${RKNN_LIB_PATH}")
+    message(FATAL_ERROR "RKNN link library not found: ${RKNN_LIB_PATH}")
 endif()
 
 target_link_libraries(AlertGateway PRIVATE
-    ${RKNN_STUB}
+    ${RKNN_LIB_PATH}
     ${MPP_LIB}
     ${RGA_LIB}
     ${PAHO_C_LIB}
@@ -102,18 +114,26 @@ target_link_libraries(AlertGateway PRIVATE
 # are present on the board but not in the cross-compile sysroot.
 target_link_options(AlertGateway PRIVATE -Wl,--allow-shlib-undefined)
 
-# Collect the application and locally built Paho runtime libraries for upload.
-# Rockchip/FFmpeg libraries are supplied by the matching board image.
-add_custom_command(TARGET AlertGateway POST_BUILD #关联到目标文件，编译后执行
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/deploy/lib" #创建文件夹
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different             # 将build文件夹里的编译结果复制到文件夹
+# Collect application-private runtime libraries for upload.
+add_custom_command(TARGET AlertGateway POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${FFMPEG_DEPLOY_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/deploy/lib"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "$<TARGET_FILE:AlertGateway>" "${CMAKE_BINARY_DIR}/deploy/AlertGateway"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different             #把两个动态链接库也复制过去    
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PAHO_C_LIB}" "${CMAKE_BINARY_DIR}/deploy/lib/libpaho-mqtt3a.so.1"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different 
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PAHO_CPP_LIB}" "${CMAKE_BINARY_DIR}/deploy/lib/libpaho-mqttpp3.so.1"
     VERBATIM
 )
+if(FFMPEG_RUNTIME_LIBS)
+    add_custom_command(TARGET AlertGateway POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${FFMPEG_DEPLOY_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${FFMPEG_RUNTIME_LIBS} "${FFMPEG_DEPLOY_DIR}"
+        VERBATIM
+    )
+endif()
 
 # Standalone RKNN microbenchmark used for controlled model comparisons.
 # Disabled by default so the production build remains unchanged.
@@ -128,21 +148,18 @@ if(BUILD_RKNN_BENCHMARK)
         ${TP}/rknn/include
         ${CMAKE_SOURCE_DIR}/src
     )
-    target_link_libraries(rknn_benchmark PRIVATE ${RKNN_STUB} pthread)
+    target_link_libraries(rknn_benchmark PRIVATE ${RKNN_LIB_PATH} pthread)
     target_compile_options(rknn_benchmark PRIVATE -g -O2)
 endif()
 
-# Camera + production InferThread smoke test without RTMP/MQTT dependencies.
+# Camera + production ChannelInference smoke test without RTMP/MQTT dependencies.
 option(BUILD_INFER_CAMERA_SMOKE "Build the camera inference smoke test" OFF)
 if(BUILD_INFER_CAMERA_SMOKE)
     add_executable(infer_camera_smoke
         tools/benchmark/infer_camera_smoke.cpp
         src/capture/CaptureThread.cpp
-        src/infer/RoiFilter.cpp
-        src/infer/TilingTask.cpp
-        src/infer/ThumbnailTask.cpp
         src/infer/NpuInferenceScheduler.cpp
-        src/infer/InferThread.cpp
+        src/infer/ChannelInference.cpp
         src/infer/RockchipYoloPostprocess.cpp
         src/infer/YoloPostprocess.cpp
     )
@@ -153,7 +170,7 @@ if(BUILD_INFER_CAMERA_SMOKE)
         ${CMAKE_SOURCE_DIR}/src
     )
     target_link_libraries(infer_camera_smoke PRIVATE
-        ${RKNN_STUB}
+        ${RKNN_LIB_PATH}
         ${RGA_LIB}
         pthread
     )
@@ -162,10 +179,7 @@ endif()
 option(BUILD_IMAGE_PROCESSING_SMOKE "Build image processing smoke test" OFF)
 if(BUILD_IMAGE_PROCESSING_SMOKE)
     add_executable(image_processing_smoke
-        tools/benchmark/image_processing_smoke.cpp
-        src/infer/RoiFilter.cpp
-        src/infer/TilingTask.cpp
-        src/infer/ThumbnailTask.cpp)
+        tools/benchmark/image_processing_smoke.cpp)
     target_include_directories(image_processing_smoke PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endif()
 
