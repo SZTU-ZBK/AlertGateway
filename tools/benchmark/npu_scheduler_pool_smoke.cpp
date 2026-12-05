@@ -30,7 +30,7 @@ int main() {
         return NpuInferenceResult{};
     });
     scheduler.set_executors(executors);
-    for (int fail_at : {2, 4}) { // 后处理线程、NPU 线程分别发生部分启动失败。
+    for (int fail_at : {2, 4, 6}) { // 后处理、NPU、唯一预处理线程分别发生启动失败。
         fail_after=fail_at;
         bool failed=false;
         try {scheduler.start();} catch (const std::system_error&) {failed=true;}

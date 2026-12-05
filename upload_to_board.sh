@@ -5,7 +5,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${BUILD_DIR:-$PROJECT_DIR/build-atk-arm64}"
 BOARD_USER="${BOARD_USER:-root}"
-BOARD_IP="${BOARD_IP:-10.34.39.99}"
+BOARD_IP="${BOARD_IP:-192.168.94.18}"
 REMOTE_DIR="${REMOTE_DIR:-/tmp/alertgateway-multi-1080p}"
 
 # This path is embedded in a remote POSIX shell command.

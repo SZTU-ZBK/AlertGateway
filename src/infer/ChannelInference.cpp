@@ -98,7 +98,7 @@ void ChannelInference::on_scheduled_result(const NpuInferenceResult& result) {
     shared_dets_.update(result.detections, result.frame_id, result.pts_ms,
                         result.frame_width, result.frame_height);
     const auto now = std::chrono::steady_clock::now();
-    record_timings(result.preprocess_ms, result.input_sync_ms, result.npu_ms,
+    record_timings(result.preprocess_ms, result.input_bind_ms + result.input_sync_ms, result.npu_ms,
                    result.output_postprocess_ms);
     if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report_time_).count() <
         det_cfg_.report_interval_sec) {

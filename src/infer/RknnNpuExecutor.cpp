@@ -136,7 +136,8 @@ struct RknnNpuExecutor::Impl {
     std::string output_layout;
     YoloConfig yolo;
     rknn_context context = 0;
-    rknn_tensor_mem* input_memory = nullptr;
+    rknn_tensor_mem* input_memory[2]{};
+    rknn_tensor_attr input_attribute{};
     int output_count = 0;
     int box_output_index = -1;
     int class_output_index = -1;
@@ -213,12 +214,15 @@ bool RknnNpuExecutor::start(std::string* error) {
     }
 
     const uint32_t bytes = input.size_with_stride > 0 ? input.size_with_stride : input.size;
-    impl_->input_memory = rknn_create_mem(impl_->context, bytes);
-    if (!impl_->input_memory) return fail("rknn_create_mem(input) failed");
+    for (auto& memory : impl_->input_memory) {
+        memory = rknn_create_mem(impl_->context, bytes);
+        if (!memory) return fail("rknn_create_mem(input) failed");
+    }
     input.pass_through = 0;
     input.type = RKNN_TENSOR_UINT8;
     input.fmt = RKNN_TENSOR_NHWC;
-    ret = rknn_set_io_mem(impl_->context, impl_->input_memory, &input);
+    impl_->input_attribute = input;
+    ret = rknn_set_io_mem(impl_->context, impl_->input_memory[0], &impl_->input_attribute);
     if (ret != RKNN_SUCC) return fail("rknn_set_io_mem(input) failed: " + std::to_string(ret));
     impl_->started = true;
     std::cout << "[NpuExecutor] RKNN context ready, core_mask=" << core_mask_ << " SRAM input_bytes=" << bytes << "\n" << std::flush;
@@ -227,9 +231,11 @@ bool RknnNpuExecutor::start(std::string* error) {
 
 void RknnNpuExecutor::stop() {
     if (!impl_) return;
-    if (impl_->input_memory && impl_->context) {
-        rknn_destroy_mem(impl_->context, impl_->input_memory);
-        impl_->input_memory = nullptr;
+    for (auto& memory : impl_->input_memory) {
+        if (memory && impl_->context) {
+            rknn_destroy_mem(impl_->context, memory);
+            memory = nullptr;
+        }
     }
     if (impl_->context) {
         rknn_destroy(impl_->context);
@@ -286,8 +292,24 @@ NpuInferenceScheduler::Postprocessor RknnNpuExecutor::make_postprocessor() const
     };
 }
 
+bool RknnNpuExecutor::prepare(Frame& frame, size_t input_slot) {
+    if (!ready() || frame.empty() || frame.width <= 0 || frame.height <= 0) return false;
+    uint8_t* input = static_cast<uint8_t*>(impl_->input_memory[input_slot]->virt_addr);
+    const bool letterbox = impl_->output_layout == "rockchip_dfl";
+    if (!rga_to_rgb(frame, letterbox, input, impl_->model_width, impl_->model_height)) {
+        yuv_to_rgb(frame, &impl_->cpu_rgb);
+        resize_rgb(impl_->cpu_rgb, frame.width, frame.height, input,
+                   impl_->model_width, impl_->model_height, letterbox);
+    }
+    // RGA 同步完成，只保留后续推理/后处理需要的帧编号、时间戳和原始尺寸。
+    frame.dma_buffer.reset();
+    frame.raw_data = {};
+    frame.rgb_data.clear();
+    return true;
+}
+
 NpuInferenceResult RknnNpuExecutor::infer(const NpuChannelConfig& channel, const Frame& frame,
-                                       NpuOutputBuffer& storage) {
+                                       size_t input_slot, NpuOutputBuffer& storage) {
     NpuInferenceResult result;
     result.channel_id = channel.channel_id;
     result.frame_id = frame.frame_id;
@@ -296,18 +318,11 @@ NpuInferenceResult RknnNpuExecutor::infer(const NpuChannelConfig& channel, const
     result.pts_ms = frame.pts_ms;
     result.timestamp_ms = frame.timestamp_ms;
     result.success = false;
-    if (!ready() || frame.empty() || frame.width <= 0 || frame.height <= 0) return result;
-
     const auto started_at = std::chrono::steady_clock::now();
-    uint8_t* input = static_cast<uint8_t*>(impl_->input_memory->virt_addr);
-    const bool letterbox = impl_->output_layout == "rockchip_dfl";
-    if (!rga_to_rgb(frame, letterbox, input, impl_->model_width, impl_->model_height)) {
-        yuv_to_rgb(frame, &impl_->cpu_rgb);
-        resize_rgb(impl_->cpu_rgb, frame.width, frame.height, input,
-                   impl_->model_width, impl_->model_height, letterbox);
-    }
-    const auto preprocessed_at = std::chrono::steady_clock::now();
-    const int sync_ret = rknn_mem_sync(impl_->context, impl_->input_memory, RKNN_MEMORY_SYNC_TO_DEVICE);
+    auto* input = impl_->input_memory[input_slot];
+    if (rknn_set_io_mem(impl_->context, input, &impl_->input_attribute) != RKNN_SUCC) return result;
+    const auto bound_at = std::chrono::steady_clock::now();
+    const int sync_ret = rknn_mem_sync(impl_->context, input, RKNN_MEMORY_SYNC_TO_DEVICE);
     const auto synced_at = std::chrono::steady_clock::now();
     if (sync_ret != RKNN_SUCC) return result;
     const int run_ret = rknn_run(impl_->context, nullptr);
@@ -319,8 +334,8 @@ NpuInferenceResult RknnNpuExecutor::infer(const NpuChannelConfig& channel, const
     const int release_ret = rknn_outputs_release(impl_->context, impl_->output_count, outputs.data());
     if (release_ret != RKNN_SUCC) return result;
     const auto completed_at = std::chrono::steady_clock::now();
-    result.preprocess_ms = elapsed_ms(started_at, preprocessed_at);
-    result.input_sync_ms = elapsed_ms(preprocessed_at, synced_at);
+    result.input_bind_ms = elapsed_ms(started_at, bound_at);
+    result.input_sync_ms = elapsed_ms(bound_at, synced_at);
     result.npu_ms = elapsed_ms(synced_at, completed_at); // 包含 outputs_get 等待完成的时间。
     result.success = true;
     return result;

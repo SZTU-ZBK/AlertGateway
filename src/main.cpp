@@ -285,14 +285,18 @@ int main(int argc, char* argv[]) {
         if (scheduler_config.enabled) {
             std::vector<int> masks{7};
             if (scheduler_config.mode == "global_pool") masks = {1, 2, 4};
-            std::vector<NpuInferenceScheduler::InferExecutor> callbacks;
+            std::vector<NpuInferenceScheduler::Preprocessor> preprocessors;
+            std::vector<NpuInferenceScheduler::PreparedInferExecutor> callbacks;
             for (int mask : masks) {
                 auto executor = std::make_shared<RknnNpuExecutor>(executor_model_config(channels.front()), mask);
                 std::string error;
                 if (!executor->start(&error)) throw std::runtime_error("NPU executor startup failed: " + error);
                 npu_executors.push_back(executor);
-                callbacks.push_back([executor](const NpuChannelConfig& channel, const Frame& frame, NpuOutputBuffer& output) {
-                    return executor->infer(channel, frame, output);
+                preprocessors.push_back([executor](Frame& frame, size_t input_slot) {
+                    return executor->prepare(frame, input_slot);
+                });
+                callbacks.push_back([executor](const NpuChannelConfig& channel, const Frame& frame, size_t input_slot, NpuOutputBuffer& output) {
+                    return executor->infer(channel, frame, input_slot, output);
                 });
             }
             npu_scheduler = std::make_shared<NpuInferenceScheduler>(scheduler_config);
@@ -301,13 +305,14 @@ int main(int argc, char* argv[]) {
                 postprocessors.push_back(npu_executors.front()->make_postprocessor());
             std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
             const size_t buffer_count = channels.size() * scheduler_config.postprocess_queue_capacity +
-                                        scheduler_config.postprocess_workers;
+                                        scheduler_config.postprocess_workers + masks.size();
             for (size_t i = 0; i < buffer_count; ++i)
                 buffers.push_back(npu_executors.front()->make_output_buffer());
-            npu_scheduler->set_pipeline(std::move(callbacks), std::move(postprocessors), std::move(buffers));
+            npu_scheduler->set_pipeline(std::move(preprocessors), std::move(callbacks), std::move(postprocessors), std::move(buffers));
             npu_scheduler->start();
             std::cout << "[NpuScheduler] mode=" << scheduler_config.mode
                       << " workers=" << masks.size()
+                      << " pre_workers=1 input_buffers_per_core=2"
                       << " infer_capacity_per_channel=" << scheduler_config.inference_queue_capacity
                       << " post_workers=" << scheduler_config.postprocess_workers
                       << " post_capacity_per_channel=" << scheduler_config.postprocess_queue_capacity

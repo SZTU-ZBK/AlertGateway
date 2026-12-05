@@ -65,6 +65,117 @@ void check_idle(NpuInferenceScheduler& scheduler) {
     assert(s.buffers_in_use == 0 && s.post_queued == 0 && s.post_active == 0);
 }
 
+// 真实双槽调度路径：第一帧推理期间必须能准备同通道第二帧，且不得覆写第一帧输入。
+void preprocess_overlaps_infer() {
+    NpuInferenceScheduler scheduler(config());
+    Gate first_infer;
+    std::array<std::atomic<uint64_t>, 2> inputs{};
+    std::atomic<bool> first_running{false}, second_prepared{false};
+    std::atomic<int> completed{0};
+    NpuInferenceScheduler::Preprocessor prepare = [&](Frame& f, size_t slot) {
+        inputs[slot] = f.frame_id;
+        if (f.frame_id == 2) {
+            assert(first_running);
+            second_prepared = true;
+        }
+        return true;
+    };
+    NpuInferenceScheduler::PreparedInferExecutor infer = [&](const NpuChannelConfig& c, const Frame& f,
+                                                            size_t slot, NpuOutputBuffer& b) {
+        assert(inputs[slot] == f.frame_id);
+        if (f.frame_id == 1) {
+            first_running = true;
+            first_infer.wait();
+            assert(inputs[slot] == 1);
+            first_running = false;
+        }
+        auto& output = static_cast<Output&>(b);
+        output.frame = f.frame_id;
+        output.channel = c.channel_id;
+        return NpuInferenceResult{};
+    };
+    std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
+    for (int i = 0; i < 3; ++i) buffers.push_back(std::make_unique<Output>());
+    scheduler.set_pipeline({prepare}, {infer}, {check_output, check_output}, std::move(buffers));
+    scheduler.register_channel({"one", 1000, 1}, [&](const NpuInferenceResult& r) {
+        assert(r.success && r.frame_id == static_cast<uint64_t>(completed + 1));
+        ++completed;
+    });
+    scheduler.start();
+    assert(scheduler.submit("one", frame(1)));
+    await([&] { return first_running.load(); });
+    assert(scheduler.submit("one", frame(2)));
+    await([&] { return second_prepared.load(); });
+    assert(completed == 0);
+    first_infer.release();
+    await([&] { return completed == 2; });
+    scheduler.stop();
+    check_idle(scheduler);
+}
+
+// 一个预处理线程服务三个 NPU 执行器；输入槽已满的执行器不得阻塞其他执行器，六个输入槽保持独占。
+void single_preprocessor_serves_three_workers() {
+    NpuInferenceScheduler scheduler(config());
+    Gate first_infer;
+    std::array<std::array<std::atomic<uint64_t>, 2>, 3> inputs{};
+    std::array<std::atomic<int>, 3> prepared{}, used_slots{};
+    std::atomic<int> running{0}, completed{0};
+    std::mutex prepare_mutex;
+    std::thread::id prepare_thread;
+    std::vector<NpuInferenceScheduler::Preprocessor> preprocessors;
+    std::vector<NpuInferenceScheduler::PreparedInferExecutor> executors;
+    for (size_t worker = 0; worker < 3; ++worker) {
+        preprocessors.push_back([&, worker](Frame& f, size_t slot) {
+            std::lock_guard<std::mutex> lock(prepare_mutex);
+            if (prepare_thread == std::thread::id{}) prepare_thread = std::this_thread::get_id();
+            assert(prepare_thread == std::this_thread::get_id());
+            assert(slot < 2);
+            inputs[worker][slot] = f.frame_id;
+            used_slots[worker].fetch_or(1 << slot);
+            ++prepared[f.frame_id / 10];
+            return true;
+        });
+        executors.push_back([&, worker](const NpuChannelConfig& c, const Frame& f,
+                                       size_t slot, NpuOutputBuffer& b) {
+            assert(inputs[worker][slot] == f.frame_id);
+            if (f.frame_id % 10 == 1) {
+                ++running;
+                first_infer.wait();
+                assert(inputs[worker][slot] == f.frame_id);
+                --running;
+            }
+            auto& output = static_cast<Output&>(b);
+            output.frame = f.frame_id;
+            output.channel = c.channel_id;
+            return NpuInferenceResult{};
+        });
+    }
+    std::vector<std::unique_ptr<NpuOutputBuffer>> buffers;
+    for (int i = 0; i < 6; ++i) buffers.push_back(std::make_unique<Output>());
+    scheduler.set_pipeline(std::move(preprocessors), std::move(executors),
+                           {check_output, check_output}, std::move(buffers));
+    for (int channel = 0; channel < 3; ++channel)
+        scheduler.register_channel({std::to_string(channel), 1000, 1}, [&](const NpuInferenceResult& r) {
+            assert(r.success);
+            ++completed;
+        });
+    scheduler.start();
+    for (int channel = 0; channel < 3; ++channel) {
+        const auto id = std::to_string(channel);
+        assert(scheduler.submit(id, frame(channel * 10 + 1)));
+        await([&] { return running == channel + 1; });
+        assert(scheduler.submit(id, frame(channel * 10 + 2)));
+        await([&] { return prepared[channel] == 2; });
+        // 此通道两槽已被推理中和预处理/等待推理的任务占用，继续为其他通道供帧。
+    }
+    assert(completed == 0 && scheduler.stats().buffers_in_use == 6);
+    for (const auto& slots : used_slots) assert(slots == 3);
+    first_infer.release();
+    await([&] { return completed == 6; });
+    scheduler.stop();
+    check_idle(scheduler);
+}
+
 void output_pool_exhaustion() {
     auto cfg = config();
     cfg.postprocess_queue_capacity = 3;
@@ -346,6 +457,8 @@ void detailed_post_timings() {
 }
 
 int main() {
+    preprocess_overlaps_infer();
+    single_preprocessor_serves_three_workers();
     output_pool_exhaustion();
     per_channel_backpressure(1);
     per_channel_backpressure(3);
@@ -356,5 +469,5 @@ int main() {
     cancellation_during_infer(true);
     errors_return_slots();
     detailed_post_timings();
-    std::cout << "npu_postprocess_smoke: OK (backpressure, buffer ownership, overlap, order, cancellation, failures, detailed timings)\n";
+    std::cout << "npu_postprocess_smoke: OK (single preprocessor, backpressure, buffer ownership, overlap, order, cancellation, failures, detailed timings)\n";
 }

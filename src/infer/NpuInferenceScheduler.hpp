@@ -44,6 +44,7 @@ struct NpuInferenceResult {
     int64_t timestamp_ms = 0;
     std::vector<Detection> detections;
     float preprocess_ms = 0.0f;
+    float input_bind_ms = 0.0f;
     float input_sync_ms = 0.0f;
     float npu_ms = 0.0f;
     float output_postprocess_ms = 0.0f;
@@ -92,9 +93,11 @@ struct NpuSchedulerStats {
 class NpuInferenceScheduler {
 public:
     using Completion = std::function<void(const NpuInferenceResult&)>;
-    // 同步模拟执行器入口；生产环境通过 set_pipeline 绑定两个独立阶段。
+    // 同步模拟执行器入口；生产环境通过 set_pipeline 绑定三个独立阶段。
     using Executor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&)>;
     using InferExecutor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&, NpuOutputBuffer&)>;
+    using Preprocessor = std::function<bool(Frame&, size_t)>;
+    using PreparedInferExecutor = std::function<NpuInferenceResult(const NpuChannelConfig&, const Frame&, size_t, NpuOutputBuffer&)>;
     using Postprocessor = std::function<void(NpuOutputBuffer&, NpuInferenceResult&)>;
 
     explicit NpuInferenceScheduler(NpuSchedulerConfig config);
@@ -108,6 +111,9 @@ public:
     void set_executors(std::vector<Executor> executors);
     void set_pipeline(std::vector<InferExecutor> executors, std::vector<Postprocessor> postprocessors,
                       std::vector<std::unique_ptr<NpuOutputBuffer>> buffers);
+    void set_pipeline(std::vector<Preprocessor> preprocessors, std::vector<PreparedInferExecutor> executors,
+                      std::vector<Postprocessor> postprocessors,
+                      std::vector<std::unique_ptr<NpuOutputBuffer>> buffers);
     void register_channel(NpuChannelConfig channel, Completion completion = {});
     void unregister_channel(const std::string& channel_id);
     bool submit(const std::string& channel_id, Frame frame);
@@ -120,11 +126,17 @@ private:
     struct ChannelState;
     struct PendingJob;
     struct PostJob;
+    struct NpuInputState;
 
-    void run(size_t worker_index);
+    void configure_pipeline(std::vector<Preprocessor> preprocessors, std::vector<PreparedInferExecutor> executors,
+                            std::vector<Postprocessor> postprocessors,
+                            std::vector<std::unique_ptr<NpuOutputBuffer>> buffers, size_t input_slots);
+    void run_preprocess();
+    void run(size_t npu_executor_index);
     void run_postprocess(size_t worker_index);
     void discard_post_jobs_locked(ChannelState& state);
-    bool select_job_locked(PendingJob* job,
+    void discard_ready_locked(NpuInputState& npu_input_state);
+    bool select_job_locked(size_t npu_executor_index, PendingJob* job,
                            std::chrono::steady_clock::time_point* wake_at);
     void drop_stale_locked(std::chrono::steady_clock::time_point now);
     void reset_stats_if_due_locked(std::chrono::steady_clock::time_point now);
@@ -132,12 +144,15 @@ private:
     NpuSchedulerConfig config_;
     mutable std::mutex mutex_;
     std::condition_variable wakeup_;
+    std::thread pre_worker_;
     std::vector<std::thread> workers_;
     std::vector<std::thread> post_workers_;
-    std::vector<InferExecutor> executors_;
+    std::vector<Preprocessor> preprocessors_; // 与执行器一一对应，由同一个预处理线程调用。
+    std::vector<PreparedInferExecutor> executors_;
+    std::vector<std::unique_ptr<NpuInputState>> npu_input_states_;
     std::vector<Postprocessor> postprocessors_;
     std::vector<std::unique_ptr<NpuOutputBuffer>> output_buffers_;
-    std::vector<size_t> free_slots_;
+    std::vector<size_t> free_output_slots_;
     size_t post_active_ = 0;
     std::map<std::string, ChannelState> channels_;
     std::vector<std::string> channel_order_;
@@ -152,7 +167,8 @@ private:
     std::vector<float> queue_wait_samples_;
     std::vector<float> e2e_samples_;
     float busy_ms_ = 0.0f;
-    uint64_t npu_jobs_ = 0, post_completed_ = 0;
+    uint64_t pre_jobs_ = 0, npu_jobs_ = 0, post_completed_ = 0;
+    latency::Stats pre_time_, pre_ready_wait_time_;
     // 均在 mutex_ 下更新。total/queue/process/callback 按完成任务统计；lock/pick 按操作统计。
     latency::Stats post_total_time_, post_queue_time_, post_process_time_, post_callback_time_;
     latency::Stats post_lock_time_, post_pick_time_;

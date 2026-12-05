@@ -54,7 +54,7 @@
     "bitrate_kbps": 5000
   },
   "mqtt": {
-    "broker": "10.34.1.251",
+    "broker": "192.168.94.67",
     "port": 18830,
     "topic": "desk/usb_camera",
     "client_id": "AlertGateway-USB-smoke"
@@ -71,7 +71,7 @@
       "id": "1",
       "source": {
         "type": "pull_stream",
-        "url": "rtmp://10.34.1.251:1935/live/multi_camera",
+        "url": "rtmp://192.168.94.67:1935/live/multi_camera",
         "width": 1920,
         "height": 1080,
         "fps": 30,
@@ -81,7 +81,7 @@
         "output_height": 1080
       },
       "stream": {
-        "rtmp_url": "rtmp://10.34.1.251:1935/live/multi_result_1"
+        "rtmp_url": "rtmp://192.168.94.67:1935/live/multi_result_1"
       },
       "mqtt": {
         "topic": "desk/multi/1"
@@ -91,7 +91,7 @@
       "id": "2",
       "source": {
         "type": "pull_stream",
-        "url": "rtmp://10.34.1.251:1935/live/multi_camera",
+        "url": "rtmp://192.168.94.67:1935/live/multi_camera",
         "width": 1920,
         "height": 1080,
         "fps": 30,
@@ -101,7 +101,7 @@
         "output_height": 1080
       },
       "stream": {
-        "rtmp_url": "rtmp://10.34.1.251:1935/live/multi_result_2"
+        "rtmp_url": "rtmp://192.168.94.67:1935/live/multi_result_2"
       },
       "mqtt": {
         "topic": "desk/multi/2"
@@ -111,7 +111,7 @@
       "id": "3",
       "source": {
         "type": "pull_stream",
-        "url": "rtmp://10.34.1.251:1935/live/multi_camera",
+        "url": "rtmp://192.168.94.67:1935/live/multi_camera",
         "width": 1920,
         "height": 1080,
         "fps": 30,
@@ -121,7 +121,7 @@
         "output_height": 1080
       },
       "stream": {
-        "rtmp_url": "rtmp://10.34.1.251:1935/live/multi_result_3"
+        "rtmp_url": "rtmp://192.168.94.67:1935/live/multi_result_3"
       },
       "mqtt": {
         "topic": "desk/multi/3"
@@ -131,7 +131,7 @@
       "id": "4",
       "source": {
         "type": "pull_stream",
-        "url": "rtmp://10.34.1.251:1935/live/multi_camera",
+        "url": "rtmp://192.168.94.67:1935/live/multi_camera",
         "width": 1920,
         "height": 1080,
         "fps": 30,
@@ -141,7 +141,7 @@
         "output_height": 1080
       },
       "stream": {
-        "rtmp_url": "rtmp://10.34.1.251:1935/live/multi_result_4"
+        "rtmp_url": "rtmp://192.168.94.67:1935/live/multi_result_4"
       },
       "mqtt": {
         "topic": "desk/multi/4"
