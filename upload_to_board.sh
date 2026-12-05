@@ -27,7 +27,12 @@ elif [[ -f "$BUILD_DIR/lib/libpaho-mqtt3a.so.1" && -f "$BUILD_DIR/lib/libpaho-mq
     PAHO_DIR="$BUILD_DIR/lib"
 fi
 CONFIG="${CONFIG_FILE:-$PROJECT_DIR/config/config_multi_camera.json}"
-MODEL="$PROJECT_DIR/model/yolov8s_rockchip_dfl.rknn"
+MODEL_PATH="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["model"]["path"])' "$CONFIG")"
+if [[ ! "$MODEL_PATH" =~ ^model/[^/]+\.rknn$ ]]; then
+    printf '错误：模型路径应为 model/文件名.rknn，实际为 %s\n' "$MODEL_PATH" >&2
+    exit 1
+fi
+MODEL="$PROJECT_DIR/$MODEL_PATH"
 LAUNCHER="$PROJECT_DIR/start-board.sh"
 LIBRARIES=(libpaho-mqtt3a.so.1 libpaho-mqttpp3.so.1)
 
@@ -65,7 +70,8 @@ tar -C "$stage" -cf - . |
         if [ -d \"\$staging/lib/ffmpeg-rkmpp\" ]; then
             mv -- \"\$staging/lib/ffmpeg-rkmpp\" \"\$dest/lib/ffmpeg-rkmpp\"
         fi
-        for file in lib/libpaho-mqtt3a.so.1 lib/libpaho-mqttpp3.so.1 model/yolov8s_rockchip_dfl.rknn config_srs_gui.json start.sh AlertGateway; do
+        mv -f -- \"\$staging\"/model/*.rknn \"\$dest/model/\"
+        for file in lib/libpaho-mqtt3a.so.1 lib/libpaho-mqttpp3.so.1 config_srs_gui.json start.sh AlertGateway; do
             mv -f -- \"\$staging/\$file\" \"\$dest/\$file\"
         done"
 

@@ -117,7 +117,7 @@ MPP 编码和 RTMP 回推验证，但仍保持为独立候选，不替换 V4L2 �
 采集/拉流、推理、编码三条线程通过独立队列解耦：视频源同时向编码队列（阻塞、不丢帧）和推理队列（非阻塞、可丢帧，始终推理最新帧）推送数据，推理速度不决定编码推流帧率，编码线程稳定运行在视频源帧率。推理结果通过线程安全的共享结构传递给编码线程叠加画框，两条线程互不阻塞。
 
 ### NPU 推理性能
-- **Rockchip 官方九输出 INT8 模型**：生产配置默认使用 `model/yolov8s_rockchip_dfl.rknn` 和 `model.output_layout=rockchip_dfl`，在 CPU 端完成 DFL、坐标解码和 NMS
+- **Rockchip 九输出 INT8 模型**：生产配置默认使用 `model/yolov8n_rockchip_dfl.rknn` 和 `model.output_layout=rockchip_dfl`，在 CPU 端完成 DFL、坐标解码和 NMS
 - **后处理循环优化**：重构类别筛选内层循环为顺序内存访问，改善 L1/L2 缓存命中，后处理中位数从 4.14 ms 降至 2.86 ms（降幅 31%）
 - **Zero-copy 输入 + RGA 硬件预处理**：视频源 YUYV / NV12 帧通过 RGA 一次性完成颜色空间转换与缩放，直接写入 NPU DMA 输入缓冲区
 - 各实验详情见 `docs/YOLOv8s-RK3588推理优化实验记录.md`
@@ -212,7 +212,7 @@ AlertGateway/
 ```json
 {
   "active_config": "config_4k_18mbps.json",
-  "model": { "path": "model/yolov8s_rockchip_dfl.rknn", "output_layout": "rockchip_dfl", "conf_threshold": 0.25, "iou_threshold": 0.45 },
+  "model": { "path": "model/yolov8n_rockchip_dfl.rknn", "output_layout": "rockchip_dfl", "conf_threshold": 0.25, "iou_threshold": 0.45 },
   "detection": { "target_classes": ["cell phone", "cup", "keyboard", "mouse", "laptop", "book"], "report_interval_sec": 1 },
   "stream": { "draw_detection_labels": true },
   "mqtt": { "broker": "192.168.0.168", "port": 1883, "topic": "desk/detect", "client_id": "AlertGateway-01" }
